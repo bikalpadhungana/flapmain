@@ -4,9 +4,12 @@
 // The stand has no open port: it polls the server every few seconds with the content
 // version it is showing, and only downloads the content when that version is out of date.
 //
-// Dashboard (JWT):
-//   GET /stands                    stands with content, online status, shown version
-//   PUT /stands/:device_id         { content }  save + publish (version + 1)
+// Dashboard (JWT) or partner API key (x-api-key; scope in brackets), always scoped to the org:
+//   GET /stands                    stands with content, online status, shown version  [read:devices]
+//   GET /stands/:device_id         one stand                                          [read:devices]
+//   PUT /stands/:device_id         { content, by? }  save + publish (version + 1)     [write:commands]
+// A partner (e.g. Flap, for a business's stand) passes `by` = the person who made the change;
+// it is saved as "<by> · <key label>".
 //
 // Stand (X-Device-Key = the stand's OWN key):
 //   GET /stands/poll?device_id=&v=  -> { changed: false } | { changed: true, version, content }
@@ -14,7 +17,7 @@
 const express = require('express');
 const Device = require('../models/Device');
 const DeviceType = require('../models/DeviceType');
-const { authenticateUser, checkDeviceKey, extractDeviceKey } = require('../middleware/auth');
+const { authenticateUserOrKeyScope, checkDeviceKey, extractDeviceKey } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -100,14 +103,22 @@ const cleanContent = (input) => {
   return { content: out };
 };
 
-// ─── Dashboard ────────────────────────────────────────────────────────────────
+const userName = (u) => (u && (u.name || u.username || u.email)) || 'dashboard';
+/** Who changed it: the dashboard user, or "<person> · <partner key label>" for a partner key. */
+const requester = (req) => {
+  if (!req.apiKey) return userName(req.user);
+  const who = String(req.body?.by || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 60);
+  return `${who || 'Partner'} · ${req.apiKey.label}`.slice(0, 100);
+};
 
-router.get('/', authenticateUser, async (req, res) => {
+// ─── Dashboard / partner ──────────────────────────────────────────────────────
+
+router.get('/', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
   const stands = await Device.find({ org_id: req.org_id, device_type: STAND_TYPE }).sort({ name: 1 }).lean();
   res.json({ status: 'success', stands: stands.map(toClientStand), themes: THEMES, limits: LIMITS });
 });
 
-router.put('/:device_id', authenticateUser, async (req, res) => {
+router.put('/:device_id', authenticateUserOrKeyScope('write:commands'), async (req, res) => {
   try {
     const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE });
     if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
@@ -117,7 +128,7 @@ router.put('/:device_id', authenticateUser, async (req, res) => {
     device.set('stand.content', content);
     device.set('stand.version', versionOf(device) + 1);
     device.set('stand.updated_at', new Date());
-    device.set('stand.updated_by', (req.user && (req.user.name || req.user.username || req.user.email)) || 'dashboard');
+    device.set('stand.updated_by', requester(req));
     await device.save();
 
     const stand = toClientStand(device);
@@ -162,6 +173,13 @@ router.get('/poll', async (req, res) => {
     console.error('[STAND] Poll failed:', err);
     res.status(500).json({ changed: false });
   }
+});
+
+// Declared after /poll so "poll" is never taken for a device ID
+router.get('/:device_id', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
+  const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).lean();
+  if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
+  res.json({ status: 'success', stand: toClientStand(device), themes: THEMES, limits: LIMITS });
 });
 
 module.exports = router;

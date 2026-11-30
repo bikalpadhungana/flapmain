@@ -208,6 +208,32 @@ POST https://flaap.me/api/device/external/access      (X-API-Key: FLAP_LOOKUP_AP
 
 The answer includes the cardholder lookup (`lookup.status` ok | lost | defective | unknown | denied) and, when a Flap business owns the reader, `result` (granted / denied), `reason`, `display` (3 lines for the reader) and `unlock: { device_id, duration_s }`. FlapMain then opens that lock (only if it is in the same organisation as the reader; source `card`). If Flap can't be asked, FlapMain falls back to `check-uid` / `check-phone`. Override the URL with `FLAP_ACCESS_URL`.
 
+## 5.3 Dynamic Stands via Partner API Key
+
+Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic_stand`) are table / counter signs with a 1.8" screen. Partners (e.g. Flap, for a business's stand) can read and change what they show with the same partner API key:
+
+| Method | Path | Scope | Body |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/stands` | `read:devices` | — |
+| `GET` | `/api/v1/stands/:device_id` | `read:devices` | — |
+| `PUT` | `/api/v1/stands/:device_id` | `write:commands` | `{ "content": { … }, "by": "Ram (Flap Cafe)" }` |
+
+`content` (every field optional; missing fields get the default):
+
+| Field | Type | Limit / values |
+| :--- | :--- | :--- |
+| `theme` | string | `brand` (Flap blue), `dark`, `light`, `warm`, `green` |
+| `title` | string | ≤ 24 chars; empty = no title bar |
+| `message` | string | ≤ 160 chars; `\n` for a new line; auto-sized to fit |
+| `footer` | string | ≤ 32 chars |
+| `qr` | string | ≤ 100 chars (link or text); empty = no QR code |
+| `show_logo` | boolean | Flap logo next to the message (not shown with a QR code) |
+| `brightness` | number | 10–100 (%) |
+
+The stand fonts are English letters, numbers and punctuation only; other characters show as `?` (QR codes accept any text). A stand shows new content within ~4 s. The response (`stand`) has `version` and `shown_version`: when they are equal the stand is showing the latest content; `online` is false when the stand has not checked in for 20 s. Only stands of the key's organisation are visible (`404` otherwise). `updated_by` is saved as `<by> · <key label>`.
+
+`GET /api/v1/devices/:device_id` returns `device_type: "dynamic_stand"` for these devices.
+
 ## 6. Real-Time WebSockets Telemetry (Socket.io)
 
 For dashboards requiring zero-latency telemetry streaming, connect using `socket.io-client`:
