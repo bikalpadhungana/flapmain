@@ -41,6 +41,7 @@
 #include <ArduinoJson.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
+#include "flap_logo.h" // Flap logo bitmaps (RGB565, in flash)
 
 // ===================== CONFIGURATION =====================
 #if __has_include("config.h")
@@ -67,7 +68,7 @@
 // ---- Firmware version & OTA updates from the dashboard (Firmware page) ----
 // Bump FLAP_FW_VERSION for every build you upload, or the device sees no update.
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.0.0"
+#define FLAP_FW_VERSION "1.1.0"
 #endif
 #define FLAP_OTA_BOARD "flap_cardreader_tft"
 #include "flap_ota.h"
@@ -191,6 +192,29 @@ void drawFooter() {
   tft.print(up ? WiFi.localIP().toString() : String("Wi-Fi offline"));
 }
 
+// Draw an RGB565 bitmap from flash one row at a time: one address window for the whole
+// image instead of one per pixel (much faster, especially with software SPI).
+void drawLogo(const uint16_t* img, int w, int h, int x, int y) {
+  uint16_t row[96];
+  if (w > 96) return;
+  tft.startWrite();
+  tft.setAddrWindow(x, y, w, h);
+  for (int r = 0; r < h; r++) {
+    for (int c = 0; c < w; c++) row[c] = pgm_read_word(img + r * w + c);
+    tft.writePixels(row, w);
+    yield();
+  }
+  tft.endWrite();
+}
+
+// Boot splash: big logo, name and firmware version
+void showSplash() {
+  tft.fillScreen(C_BG);
+  drawLogo(LOGO_BIG, LOGO_BIG_W, LOGO_BIG_H, (W() - LOGO_BIG_W) / 2, 4);
+  centerText("FLAP Reader", 98, 2, C_TEXT, C_BG);
+  centerText("v" FLAP_FW_VERSION, 117, 1, C_MUTED, C_BG);
+}
+
 // A small card with contactless waves, centred at (cx, cy)
 void drawCardIcon(int cx, int cy, uint16_t color) {
   tft.drawRoundRect(cx - 26, cy - 16, 44, 32, 4, color);
@@ -208,10 +232,9 @@ void drawCardIcon(int cx, int cy, uint16_t color) {
 // Ready / idle screen
 void showReadyScreen() {
   tft.fillScreen(C_BG);
-  drawHeader("FLAP Reader", C_BRAND);
-  drawCardIcon(W() / 2, 60, C_ACCENT);
-  centerText("Tap your card", 88, 1, C_TEXT, C_BG);
-  centerText("or Flap phone", 100, 1, C_MUTED, C_BG);
+  drawLogo(LOGO_SMALL, LOGO_SMALL_W, LOGO_SMALL_H, (W() - LOGO_SMALL_W) / 2, 4);
+  centerText("FLAP Reader", 64, 2, C_TEXT, C_BG);
+  centerText("Tap your card or phone", 90, 1, C_ACCENT, C_BG);
   drawFooter();
 }
 
@@ -422,10 +445,10 @@ void setup() {
   const uint16_t testColors[3] = { 0xF800, 0x07E0, 0x001F };
   for (uint16_t c : testColors) { tft.fillScreen(c); delay(250); }
   Serial.println("[TFT] init done (screen should have flashed red, green, blue)");
+  showSplash();
+  delay(1500);
   tft.fillScreen(C_BG);
   drawHeader("FLAP Reader", C_BRAND);
-  centerText("v" FLAP_FW_VERSION, 36, 1, C_MUTED, C_BG);
-  showMsg("Booting...", 400);
 
   // WiFi
   WiFi.mode(WIFI_STA);
