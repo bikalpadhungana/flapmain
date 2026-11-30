@@ -13,6 +13,9 @@
  * Libraries: Adafruit GFX Library, Adafruit ST7735 and ST7789 Library, ArduinoJson
  * (QR codes: qrcodegen.c/.h in this folder, Project Nayuki, MIT licence)
  *
+ * QR codes: up to 100 characters sit next to the message; longer ones (payment QRs such as
+ * Fonepay / NepalPay, up to 250) fill the screen on white, without title or message.
+ *
  * WIRING (ESP32 DevKit, hardware SPI):
  *   1.8" TFT (ST7735)
  *   VCC   -> 3V3
@@ -53,7 +56,7 @@
 #endif
 
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.0.0"
+#define FLAP_FW_VERSION "1.1.0"
 #endif
 #define FLAP_OTA_BOARD "flap_dynamic_stand"
 #include "flap_ota.h"
@@ -86,6 +89,8 @@ String contentJson = "";    // last content from the server (also saved in flash
 long shownVersion = 0;      // 0 = nothing yet
 unsigned long lastPoll = 0, lastPollOk = 0;
 bool offlineShown = false;
+uint16_t dotBg = 0;         // colour under the offline dot on the current screen
+const unsigned QR_INLINE_MAX = 100; // longer QR text -> full-screen QR
 
 // ===================== THEMES & FONTS =====================
 // Types used in function signatures must come before the first function (Arduino prototypes).
@@ -230,23 +235,37 @@ void drawMessage(const String& msg, int x, int y, int w, int h, uint16_t color) 
   tft.setTextSize(1);
 }
 
-// QR code (dark on white with a 2-module quiet zone) in a size x size box. Returns false if
-// the text is too long to give at least 2 px per module.
-bool drawQr(const String& text, int x, int y, int size) {
-  // Version 5 (37 modules) is the biggest that gets 2 px per module in the 84 px box: up to
-  // 106 characters with low error correction (the dashboard allows 100).
-  static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(5)];
-  static uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(5)];
-  if (!qrcodegen_encodeText(text.c_str(), tmp, qr, qrcodegen_Ecc_LOW, 1, 5, qrcodegen_Mask_AUTO, true)) return false;
+// QR code, dark on white, in a size x size box with a `quiet`-module white border. Returns
+// false if the text needs a bigger version than maxVersion or gets less than 2 px per module.
+// Version 5 (37 modules) fits the 84 px box next to the message (up to 106 characters, low
+// error correction); version 10 (57 modules, up to 271 characters) fits the full 128 px screen.
+bool drawQr(const String& text, int x, int y, int size, int maxVersion, int quiet) {
+  static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+  static uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+  if (!qrcodegen_encodeText(text.c_str(), tmp, qr, qrcodegen_Ecc_LOW, 1, maxVersion, qrcodegen_Mask_AUTO, true)) return false;
   int n = qrcodegen_getSize(qr);
-  int m = size / (n + 4);
+  int m = size / (n + 2 * quiet);
   if (m < 2) return false;
-  int total = (n + 4) * m;
+  int total = (n + 2 * quiet) * m;
   int ox = x + (size - total) / 2, oy = y + (size - total) / 2;
   tft.fillRect(ox, oy, total, total, 0xFFFF);
   for (int r = 0; r < n; r++)
     for (int c = 0; c < n; c++)
-      if (qrcodegen_getModule(qr, c, r)) tft.fillRect(ox + (c + 2) * m, oy + (r + 2) * m, m, m, 0x0000);
+      if (qrcodegen_getModule(qr, c, r)) tft.fillRect(ox + (c + quiet) * m, oy + (r + quiet) * m, m, m, 0x0000);
+  return true;
+}
+
+// Long QR (e.g. a payment QR): whole screen white (that is the quiet zone), QR as big as fits
+bool drawFullScreenQr(const String& text) {
+  tft.fillScreen(0xFFFF);
+  int size = min(W(), H());
+  if (!drawQr(text, (W() - size) / 2, 0, size, 10, 1)) {
+    tft.setTextColor(0xF800);
+    tft.setCursor(20, 60);
+    tft.print("QR text too long");
+    return false;
+  }
+  dotBg = 0xFFFF;
   return true;
 }
 
@@ -272,7 +291,11 @@ void renderContent() {
   bool showLogo = doc["show_logo"] | true;
   setBrightness(doc["brightness"] | 100);
 
+  offlineShown = false;
+  if (qrText.length() > QR_INLINE_MAX) { drawFullScreenQr(qrText); return; }
+
   tft.fillScreen(t.bg);
+  dotBg = title.length() ? t.header : t.bg;
   int top = 0, bottom = H();
 
   if (title.length()) {
@@ -302,10 +325,11 @@ void renderContent() {
   if (qrText.length()) {
     int size = min(bodyH, 84);
     int qx = W() - size - 4;
-    if (drawQr(qrText, qx, bodyY + (bodyH - size) / 2, size)) {
+    if (drawQr(qrText, qx, bodyY + (bodyH - size) / 2, size, 5, 2)) {
       textW = qx - textX - 4;
     } else {
-      Serial.println("[STAND] QR text too long for the screen");
+      drawFullScreenQr(qrText); // does not fit next to the message: use the whole screen
+      return;
     }
   } else if (showLogo) {
     drawLogo(6, bodyY + (bodyH - STAND_LOGO_H) / 2, t.bg);
@@ -313,7 +337,6 @@ void renderContent() {
     textW = W() - textX - 6;
   }
   drawMessage(message, textX, bodyY, textW, bodyH, t.text);
-  offlineShown = false;
 }
 
 // Plain information screen (no content yet / not registered)
@@ -433,14 +456,7 @@ void loop() {
   // Red dot when the server has not answered for 30 s (content stays on screen)
   bool offline = millis() - lastPollOk > 30000 && millis() > 30000;
   if (offline && !offlineShown && shownVersion > 0) {
-#if ARDUINOJSON_VERSION_MAJOR >= 7
-    JsonDocument doc;
-#else
-    DynamicJsonDocument doc(1536);
-#endif
-    deserializeJson(doc, contentJson);
-    Theme t = themeFor(doc["theme"] | "brand");
-    drawOfflineDot(true, doc["title"].as<String>().length() ? t.header : t.bg);
+    drawOfflineDot(true, dotBg);
     offlineShown = true;
   }
   delay(20);

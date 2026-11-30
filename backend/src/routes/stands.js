@@ -24,7 +24,10 @@ const router = express.Router();
 const STAND_TYPE = 'dynamic_stand';
 const ONLINE_MS = 20 * 1000;
 const THEMES = ['dark', 'light', 'brand', 'warm', 'green'];
-const LIMITS = { title: 24, message: 160, footer: 32, qr: 100 }; // qr: fits a version-5 QR on the 1.8" screen
+// qr: up to 100 sits next to the message; longer (payment QRs, up to 250) fills the screen.
+// Counted in UTF-8 bytes too, so a version-10 QR (271 bytes) always holds it.
+const LIMITS = { title: 24, message: 160, footer: 32, qr: 250 };
+const QR_INLINE_MAX = 100;
 
 const DEFAULT_CONTENT = {
   theme: 'brand',
@@ -87,7 +90,9 @@ const cleanContent = (input) => {
   for (const [key, max] of Object.entries(LIMITS)) {
     if (input[key] === undefined) continue;
     const v = String(input[key] ?? '').replace(/\r/g, '').trim();
-    if (v.length > max) return { error: `${key} can be at most ${max} characters` };
+    if (v.length > max || (key === 'qr' && Buffer.byteLength(v, 'utf8') > max)) {
+      return { error: `${key} can be at most ${max} characters` };
+    }
     out[key] = v;
   }
   if (input.theme !== undefined) {
@@ -115,7 +120,7 @@ const requester = (req) => {
 
 router.get('/', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
   const stands = await Device.find({ org_id: req.org_id, device_type: STAND_TYPE }).sort({ name: 1 }).lean();
-  res.json({ status: 'success', stands: stands.map(toClientStand), themes: THEMES, limits: LIMITS });
+  res.json({ status: 'success', stands: stands.map(toClientStand), themes: THEMES, limits: LIMITS, qr_inline_max: QR_INLINE_MAX });
 });
 
 router.put('/:device_id', authenticateUserOrKeyScope('write:commands'), async (req, res) => {

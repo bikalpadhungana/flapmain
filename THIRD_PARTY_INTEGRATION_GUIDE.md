@@ -226,11 +226,11 @@ Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic
 | `title` | string | ≤ 24 chars; empty = no title bar |
 | `message` | string | ≤ 160 chars; `\n` for a new line; auto-sized to fit |
 | `footer` | string | ≤ 32 chars |
-| `qr` | string | ≤ 100 chars (link or text); empty = no QR code |
+| `qr` | string | ≤ 250 chars (link, text or payment QR such as Fonepay / NepalPay EMVCo); empty = no QR code. Up to 100: shown next to the message. Over 100: the QR fills the whole screen on white, and title / message / footer are hidden (stand firmware 1.1.0+). |
 | `show_logo` | boolean | Flap logo next to the message (not shown with a QR code) |
 | `brightness` | number | 10–100 (%) |
 
-The stand fonts are English letters, numbers and punctuation only; other characters show as `?` (QR codes accept any text). A stand shows new content within ~4 s. The response (`stand`) has `version` and `shown_version`: when they are equal the stand is showing the latest content; `online` is false when the stand has not checked in for 20 s. Only stands of the key's organisation are visible (`404` otherwise). `updated_by` is saved as `<by> · <key label>`.
+The current maximum is also returned as `limits.qr` by `GET /api/v1/stands`. The stand fonts are English letters, numbers and punctuation only; other characters show as `?` (QR codes accept any text). A stand shows new content within ~4 s. The response (`stand`) has `version` and `shown_version`: when they are equal the stand is showing the latest content; `online` is false when the stand has not checked in for 20 s. Only stands of the key's organisation are visible (`404` otherwise). `updated_by` is saved as `<by> · <key label>`.
 
 `GET /api/v1/devices/:device_id` returns `device_type: "dynamic_stand"` for these devices.
 

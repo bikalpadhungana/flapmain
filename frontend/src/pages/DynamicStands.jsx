@@ -13,7 +13,8 @@ const THEMES = {
   warm: { label: 'Warm', bg: '#202020', text: '#ffffff', muted: '#c0c0c0', header: '#f88c00', headerText: '#000000' },
   green: { label: 'Green', bg: '#080808', text: '#ffffff', muted: '#989c98', header: '#00bc00', headerText: '#ffffff' },
 };
-const DEFAULT_LIMITS = { title: 24, message: 160, footer: 32, qr: 100 };
+const DEFAULT_LIMITS = { title: 24, message: 160, footer: 32, qr: 250 };
+const QR_INLINE_MAX = 100; // longer QR text fills the whole screen (firmware 1.1.0+)
 const NON_ASCII = /[^\x20-\x7E\n]/;
 
 const timeAgo = (d) => {
@@ -53,10 +54,13 @@ function wrap(ctx, text, maxW, maxLines) {
 }
 
 // Placeholder QR (the real one is generated on the stand): finder squares + pseudo-random modules
-function drawQrPlaceholder(ctx, text, x, y, size) {
-  const n = text.length <= 17 ? 21 : text.length <= 32 ? 25 : text.length <= 53 ? 29 : text.length <= 78 ? 33 : 37;
-  const m = Math.floor(size / (n + 4));
-  const total = (n + 4) * m, ox = x + (size - total) / 2, oy = y + (size - total) / 2;
+// Byte capacity of QR versions 1-10 with low error correction
+const QR_CAP = [17, 32, 53, 78, 106, 134, 154, 192, 230, 271];
+function drawQrPlaceholder(ctx, text, x, y, size, quiet = 2) {
+  const v = QR_CAP.findIndex((c) => new TextEncoder().encode(text).length <= c) + 1 || 10;
+  const n = 17 + 4 * v;
+  const m = Math.floor(size / (n + 2 * quiet));
+  const total = (n + 2 * quiet) * m, ox = x + (size - total) / 2, oy = y + (size - total) / 2;
   ctx.fillStyle = '#fff'; ctx.fillRect(ox, oy, total, total);
   ctx.fillStyle = '#000';
   let h = 2166136261;
@@ -71,7 +75,7 @@ function drawQrPlaceholder(ctx, text, x, y, size) {
     } else {
       h = Math.imul(h ^ (r * 131 + c), 2654435761); on = (h >>> 16) & 1;
     }
-    if (on) ctx.fillRect(ox + (c + 2) * m, oy + (r + 2) * m, m, m);
+    if (on) ctx.fillRect(ox + (c + quiet) * m, oy + (r + quiet) * m, m, m);
   }
 }
 
@@ -84,6 +88,11 @@ function StandPreview({ content, logo }) {
     const clean = (s) => (s || '').replace(/[^\x20-\x7E\n]/g, '?');
     ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
     ctx.imageSmoothingEnabled = true;
+    if ((content.qr || '').length > QR_INLINE_MAX) { // long (payment) QR: full screen on white
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+      drawQrPlaceholder(ctx, content.qr, (W - H) / 2, 0, H, 1);
+      return;
+    }
     ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W, H);
     ctx.textBaseline = 'alphabetic';
     let top = 0, bottom = H;
@@ -289,7 +298,12 @@ export default function DynamicStands() {
                   {field('title', 'Title (top bar, empty = no bar)')}
                   {field('message', 'Message', true)}
                   {field('footer', 'Footer (small line at the bottom)')}
-                  {field('qr', 'QR code (link or text, empty = no QR)')}
+                  {field('qr', 'QR code (link, text or payment QR; empty = no QR)')}
+                  {(draft.qr || '').length > QR_INLINE_MAX && (
+                    <span className="text-xs text-muted" style={{ marginTop: -8 }}>
+                      Over {QR_INLINE_MAX} characters: the QR fills the whole screen; title, message and footer are hidden. Needs stand firmware 1.1.0+.
+                    </span>
+                  )}
                   <label className="text-sm flex items-center gap-2" style={{ opacity: draft.qr ? 0.5 : 1 }}>
                     <input type="checkbox" checked={!!draft.show_logo} disabled={!!draft.qr} onChange={(e) => set('show_logo', e.target.checked)} />
                     Show Flap logo {draft.qr ? '(hidden while a QR code is shown)' : ''}
