@@ -36,3 +36,6 @@ secrets.h
 
 # Door lock settings (Wi-Fi password, device key)
 hardwarecode/esp8266_door_lock/config.h
+
+# Card reader (TFT) settings (Wi-Fi password, device key)
+hardwarecode/flap_cardreader_tft/config.h

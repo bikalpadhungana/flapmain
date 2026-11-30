@@ -1,0 +1,20 @@
+// Copy this file to config.h (same folder) and fill it in. config.h is git-ignored.
+#pragma once
+
+#define WIFI_SSID           "your-wifi"
+#define WIFI_PASSWORD       "your-wifi-password"
+
+// Server: VPS, or http://<backend-ip>:5003 for a local backend
+#define FLAPMAIN_SERVER     "https://main.esainnovation.com"
+// From the dashboard (Hardware & Devices): this reader's device ID and its own key
+#define FLAPMAIN_DEVICE_ID  "flap-nfc-xxxx"
+#define FLAPMAIN_DEVICE_KEY "flap_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+#define BUSINESS_ID         "default_org"
+
+// ---- Optional display settings ----
+// 1 = TFT shares the SPI bus with the RC522 (faster redraws, different wiring: see the sketch header)
+// #define TFT_SHARED_SPI 0
+// Colours swapped (red<->blue) or noise along one edge? Try INITR_GREENTAB or INITR_REDTAB.
+// #define TFT_TAB      INITR_BLACKTAB
+// 1 = landscape, 3 = landscape upside down
+// #define TFT_ROTATION 1
