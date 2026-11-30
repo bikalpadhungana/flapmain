@@ -116,6 +116,15 @@ const DeviceSchema = new mongoose.Schema(
         expires_at: { type: Date, default: null },
       },
     },
+    // Dynamic stands (device_type "dynamic_stand"): what the screen should show
+    stand: {
+      content: { type: mongoose.Schema.Types.Mixed, default: null },
+      version: { type: Number, default: 0 },          // bumped on every dashboard save
+      shown_version: { type: Number, default: 0 },    // version the stand reports it is showing
+      updated_at: { type: Date, default: null },
+      updated_by: { type: String, default: '' },
+      last_poll: { type: Date, default: null },
+    },
     // Over-the-air update requested from the dashboard
     ota: {
       target: { type: mongoose.Schema.Types.ObjectId, ref: 'Firmware', default: null },

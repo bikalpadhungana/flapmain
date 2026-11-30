@@ -137,4 +137,52 @@ const lookupPhoneHolder = async (rawAuth) => {
   return { status: 'ok', uid, holder, message: 'OK', phone: true };
 };
 
-module.exports = { lookupCardHolder, lookupPhoneHolder, cleanPhoneAuth, normaliseUid };
+// ─── Business access decision ────────────────────────────────────────────────
+// A reader that a Flap business has added (and Flap approved) belongs to that business:
+// Flap decides who may enter (team / members, opening hours), records attendance and says
+// which door lock to open. One call also does the cardholder lookup, so a phone tap is
+// verified only once (its counter would make a second check look like a replay).
+//   POST https://flaap.me/api/device/external/access   (X-API-Key header)
+//   body { device_id, uid } or { device_id, phone: { pid, challenge, ctr, mac } }
+// Answer: { linked, lookup: { status, holder, message }, result?, reason?, unlock?, display? }
+// Returns null when Flap could not be asked (no key, old Flap, network) → use the lookups above.
+const ACCESS_URL = process.env.FLAP_ACCESS_URL
+  || LOOKUP_URL.replace(/check-uid\/$/, 'access');
+
+const LOOKUP_STATUSES = ['ok', 'lost', 'defective', 'unknown', 'denied', 'unverified'];
+
+const accessCheck = async ({ deviceId, uid, phoneAuth }) => {
+  const key = lookupKey();
+  if (!key || !deviceId) return null;
+  const body = phoneAuth ? { device_id: deviceId, phone: phoneAuth } : { device_id: deviceId, uid: normaliseUid(uid) };
+  if (!phoneAuth && !body.uid) return null;
+  let res;
+  try {
+    res = await fetch(ACCESS_URL, {
+      method: 'POST',
+      headers: { 'X-API-Key': key, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (err) {
+    return null;
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || !data.lookup || !LOOKUP_STATUSES.includes(data.lookup.status)) return null;
+  const lk = data.lookup;
+  const holder = lk.holder ? pickHolder({ profile: lk.holder, matchType: lk.holder.matchType, cardType: lk.holder.cardType }) : null;
+  const unlock = data.unlock && typeof data.unlock.device_id === 'string'
+    ? { device_id: data.unlock.device_id.slice(0, 80), duration_s: Math.min(Math.max(Math.round(Number(data.unlock.duration_s) || 5), 1), 60) }
+    : null;
+  const line = (v) => String(v || '').slice(0, 21);
+  return {
+    linked: !!data.linked,
+    lookup: { status: lk.status, uid: lk.uid || (phoneAuth ? `PHONE:${phoneAuth.pid}` : body.uid), holder, message: String(lk.message || '').slice(0, 80), phone: !!phoneAuth },
+    result: data.result === 'granted' ? 'granted' : data.result === 'denied' ? 'denied' : null,
+    reason: String(data.reason || '').slice(0, 80),
+    unlock,
+    display: data.display ? { line1: line(data.display.line1), line2: line(data.display.line2), line3: line(data.display.line3) } : null,
+  };
+};
+
+module.exports = { lookupCardHolder, lookupPhoneHolder, cleanPhoneAuth, normaliseUid, accessCheck };

@@ -21,6 +21,7 @@ const alertRuleRoutes = require('./routes/alertRules');
 const fusionGroupRoutes = require('./routes/fusionGroups');
 const firmwareRoutes = require('./routes/firmware');
 const lockRoutes = require('./routes/locks');
+const standRoutes = require('./routes/stands');
 
 // Swagger config import
 const swaggerDocument = require('./config/swagger.json');
@@ -35,6 +36,7 @@ console.log(`[SECURITY] DEVICE_AUTH_MODE=${deviceAuthMode()} SOCKET_AUTH_MODE=${
 connectDB()
   .then(() => {
     lockRoutes.ensureLockType().catch((e) => console.error('[LOCK] Could not register door_lock type:', e.message));
+    standRoutes.ensureStandType().catch((e) => console.error('[STAND] Could not register dynamic_stand type:', e.message));
     // ============================================================
     // MQTT DISABLED for shared hosting deployment (port 1883 blocked)
     // None of the IoT devices use MQTT — they all use HTTP POST.
@@ -114,6 +116,9 @@ app.use('/v1/firmware', firmwareRoutes);
 // Door locks (dashboard + lock hardware; see routes/locks.js)
 app.use('/api/v1/locks', lockRoutes);
 app.use('/v1/locks', lockRoutes);
+// Dynamic stands (dashboard-controlled signs; see routes/stands.js)
+app.use('/api/v1/stands', standRoutes);
+app.use('/v1/stands', standRoutes);
 
 // Tap Device & Tag API Compatibility Routes
 app.use('/api/device', deviceRoutes);

@@ -15,11 +15,12 @@ const {
   enforceDeviceAuth,
   extractDeviceKey,
   requireDeviceOrUser,
+  authenticateUserOrKeyScope,
 } = require('../middleware/auth');
 const { deviceAuthMode } = require('../config/security');
 const { evaluateAlertRules } = require('../services/alertEngine');
 const { checkOutboundUrl, postJson } = require('../services/outboundUrl');
-const { lookupCardHolder, lookupPhoneHolder, cleanPhoneAuth } = require('../services/flapCardLookup');
+const { lookupCardHolder, lookupPhoneHolder, cleanPhoneAuth, accessCheck } = require('../services/flapCardLookup');
 const { readingTimeFrom, isDuplicatePacket, mergeHeardBy, heardByStale, recordDiscovery } = require('../services/meshIngest');
 const { parseMeshText, utf8Truncate, radioNodeOf, WALKIE_NAMES } = require('../services/meshText');
 const DiscoveredNode = require('../models/DiscoveredNode');
@@ -1051,7 +1052,7 @@ router.get('/:device_id/readings', authenticateUser, async (req, res) => {
 // @route   GET /v1/devices/:device_id
 // @desc    Get detailed device details
 // @access  Private (Dashboard user)
-router.get('/:device_id', authenticateUser, async (req, res) => {
+router.get('/:device_id', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
   try {
     const device = await Device.findOne({
       device_id: req.params.device_id,
@@ -1386,8 +1387,13 @@ router.get('/:device_id/export', authenticateUser, async (req, res) => {
 
 
     // Cardholder lookup via the Flap Card API runs in parallel with forwarding,
-    // so the reader's HTTP timeout is not the sum of both.
-    const lookupPromise = phoneAuth ? lookupPhoneHolder(phoneAuth) : lookupCardHolder(uidStr);
+    // so the reader's HTTP timeout is not the sum of both. Flap's access check comes first:
+    // it also identifies the card, and for a reader a business owns it decides grant / deny.
+    const lookupPromise = (async () => {
+      const access = await accessCheck({ deviceId: tapPayload.device_id, uid: uidStr, phoneAuth });
+      if (access) return { ...access.lookup, access };
+      return phoneAuth ? lookupPhoneHolder(phoneAuth) : lookupCardHolder(uidStr);
+    })();
 
     // Target 1: Local Device API (only used in edge/local mode)
     const localTargetUrl = process.env.TAP_DEVICE_TARGET_URL || '';
@@ -1563,7 +1569,34 @@ router.get('/:device_id/export', authenticateUser, async (req, res) => {
 
     console.log('[ACTIVE TAP SESSION RECORDED FOR SCALE CORRELATION]:', activeTapSession);
 
-    const readerResult = readerResultFromLookup(lookup, uidStr, mainForwarded);
+    let readerResult = readerResultFromLookup(lookup, uidStr, mainForwarded);
+
+    // Business reader (added in Flap): Flap's decision wins, and a granted tap opens the paired lock
+    const access = lookup.access;
+    if (access && access.linked && access.result) {
+      readerResult = {
+        // denied keeps the more specific reader status (lost / defective / unknown) when there is one
+        status: access.result === 'granted' ? 'success'
+          : (['lost', 'defective', 'unknown'].includes(readerResult?.status) ? readerResult.status : 'denied'),
+        display: access.display || readerResult?.display || { line1: access.result === 'granted' ? 'Welcome' : 'Access denied', line2: '', line3: '' },
+      };
+      if (access.result === 'granted' && access.unlock) {
+        try {
+          const { queueLockCommand, LOCK_TYPE } = require('./locks');
+          const reader = await Device.findOne({ device_id: tapPayload.device_id }).select('org_id').lean();
+          const lock = reader && await Device.findOne({ device_id: access.unlock.device_id, org_id: reader.org_id, device_type: LOCK_TYPE });
+          if (lock && lock.activation_status === 'active') {
+            const who = (lookup.holder && (lookup.holder.name || lookup.holder.flapid)) || uidStr;
+            await queueLockCommand(req, lock, { action: 'unlock', seconds: access.unlock.duration_s, by: `${who} · card ${tapPayload.device_id}`.slice(0, 100), source: 'card' });
+            console.log(`[ACCESS] ${tapPayload.device_id}: granted ${who} -> unlock ${lock.device_id} for ${access.unlock.duration_s}s`);
+          } else {
+            console.warn(`[ACCESS] ${tapPayload.device_id}: lock ${access.unlock.device_id} not found / not active in this org`);
+          }
+        } catch (lockErr) {
+          console.error('[ACCESS] Could not queue the unlock:', lockErr.message);
+        }
+      }
+    }
     // A scale prompt wins for normal cards; lost/defective cards always show their warning.
     if (readerResult && (!scalePromptShown || ['lost', 'defective'].includes(readerResult.status))) {
       finalResponse.display = readerResult.display;

@@ -70,6 +70,25 @@ const authenticateUserOrApiKey = (req, res, next) => {
   return res.status(401).json({ message: 'Authentication required (Bearer token or x-api-key)' });
 };
 
+/**
+ * Dashboard JWT, or a partner API key (x-api-key) that carries `scope`.
+ * Used by the third-party integration endpoints (e.g. Flap business door locks).
+ * A JWT user is unaffected by scopes; a key without the scope gets 403.
+ */
+const authenticateUserOrKeyScope = (scope) => (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) return authenticateUser(req, res, next);
+  if (!req.headers['x-api-key']) {
+    return res.status(401).json({ message: 'Authentication required (Bearer token or x-api-key)' });
+  }
+  return authenticateApiKey(req, res, () => {
+    if (!req.apiKey.scopes.includes(scope)) {
+      return res.status(403).json({ message: `Access denied: scope '${scope}' required` });
+    }
+    next();
+  });
+};
+
 // Role authorization helper
 const authorizeRole = (requiredRole) => {
   return (req, res, next) => {
@@ -186,6 +205,7 @@ module.exports = {
   authenticateUser,
   authenticateApiKey,
   authenticateUserOrApiKey,
+  authenticateUserOrKeyScope,
   authorizeRole,
   authorizeScope,
   hashApiKey,

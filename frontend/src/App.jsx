@@ -17,6 +17,7 @@ import CameraMonitor from './pages/CameraMonitor';
 import CardReader from './pages/CardReader';
 import Firmware from './pages/Firmware';
 import DoorLocks from './pages/DoorLocks';
+import DynamicStands from './pages/DynamicStands';
 import './App.css';
 
 // Guard wrapper
@@ -174,6 +175,16 @@ function App() {
             <ProtectedRoute>
               <DashboardLayout>
                 <DoorLocks />
+              </DashboardLayout>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/dynamic-stands"
+          element={
+            <ProtectedRoute>
+              <DashboardLayout>
+                <DynamicStands />
               </DashboardLayout>
             </ProtectedRoute>
           }

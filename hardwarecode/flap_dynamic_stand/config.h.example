@@ -1,0 +1,17 @@
+// Copy this file to config.h (same folder) and fill it in. config.h is git-ignored.
+#pragma once
+
+#define WIFI_SSID           "your-wifi"
+#define WIFI_PASSWORD       "your-wifi-password"
+
+// Server: VPS, or http://<backend-ip>:5003 for a local backend
+#define FLAPMAIN_SERVER     "https://main.esainnovation.com"
+// From the dashboard (Hardware & Devices, device type "dynamic_stand"): ID and its OWN key
+#define FLAPMAIN_DEVICE_ID  "flap-stand-01"
+#define FLAPMAIN_DEVICE_KEY "flap_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+// ---- Optional ----
+// #define STAND_POLL_MS 4000          // how often to check for new content
+// #define TFT_BL        -1            // LED wired to 3V3 (no dimming)
+// #define TFT_TAB       INITR_GREENTAB // colours swapped or noise at an edge
+// #define TFT_ROTATION  3             // upside down

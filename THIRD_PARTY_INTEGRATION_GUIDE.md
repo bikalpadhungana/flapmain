@@ -179,6 +179,35 @@ External systems can verify card taps or look up cardholder identity via FlapMai
 
 ---
 
+## 5.1 Door Locks via Partner API Key
+
+Partners (e.g. Flap, for a business's door) can read and control the door locks of their organisation with a partner API key (FlapMain → API Keys):
+
+```http
+x-api-key: flap_partner_…
+```
+
+| Method | Path | Scope | Body |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/locks` | `read:devices` | — |
+| `GET` | `/api/v1/locks/:device_id/events?limit=50` | `read:devices` | — |
+| `POST` | `/api/v1/locks/:device_id/unlock` | `write:commands` | `{ "duration_s": 5, "by": "Ram (Flap Gym)" }` (1–60 s) |
+| `POST` | `/api/v1/locks/:device_id/lock` | `write:commands` | `{ "by": "…" }` |
+| `GET` | `/api/v1/devices/:device_id` | `read:devices` | — |
+
+Only devices of the key's organisation are visible. The lock log shows partner commands as `<by> · <key label>` with source `partner`. A command the lock doesn't pick up within 30 s is dropped.
+
+## 5.2 Card Reader Access Decisions (Flap)
+
+For every tap on a card reader, FlapMain first calls Flap:
+
+```http
+POST https://flaap.me/api/device/external/access      (X-API-Key: FLAP_LOOKUP_API_KEY)
+{ "device_id": "flap-nfc-notp", "uid": "04:A1:B2:C3" }      or  { "device_id": "…", "phone": { pid, challenge, ctr, mac } }
+```
+
+The answer includes the cardholder lookup (`lookup.status` ok | lost | defective | unknown | denied) and, when a Flap business owns the reader, `result` (granted / denied), `reason`, `display` (3 lines for the reader) and `unlock: { device_id, duration_s }`. FlapMain then opens that lock (only if it is in the same organisation as the reader; source `card`). If Flap can't be asked, FlapMain falls back to `check-uid` / `check-phone`. Override the URL with `FLAP_ACCESS_URL`.
+
 ## 6. Real-Time WebSockets Telemetry (Socket.io)
 
 For dashboards requiring zero-latency telemetry streaming, connect using `socket.io-client`:

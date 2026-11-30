@@ -41,7 +41,9 @@
 #include <ArduinoJson.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
+#include <Ticker.h>
 #include "flap_logo.h" // Flap logo bitmaps (RGB565, in flash)
+#include "flap_icon.h" // white wing + flapping frames (gen_flap_icon.py)
 
 // ===================== CONFIGURATION =====================
 #if __has_include("config.h")
@@ -68,7 +70,7 @@
 // ---- Firmware version & OTA updates from the dashboard (Firmware page) ----
 // Bump FLAP_FW_VERSION for every build you upload, or the device sees no update.
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.1.0"
+#define FLAP_FW_VERSION "1.2.0"
 #endif
 #define FLAP_OTA_BOARD "flap_cardreader_tft"
 #include "flap_ota.h"
@@ -192,6 +194,27 @@ void drawFooter() {
   tft.print(up ? WiFi.localIP().toString() : String("Wi-Fi offline"));
 }
 
+// Send pixels to the TFT (after setAddrWindow). With the TFT on its own pins this bit-bangs
+// through the GPIO set/clear registers: ~10x faster than the library's software SPI.
+#if !TFT_SHARED_SPI
+static_assert(TFT_SCLK < 16 && TFT_MOSI < 16, "fast TFT writes need SCK/SDA on GPIO0-15");
+void tftPush(const uint16_t* px, int n) {
+  const uint32_t sck = 1UL << TFT_SCLK, mosi = 1UL << TFT_MOSI;
+  for (int i = 0; i < n; i++) {
+    uint16_t v = px[i];
+    for (uint16_t m = 0x8000; m; m >>= 1) {
+      if (v & m) GPOS = mosi; else GPOC = mosi;
+      asm volatile("nop");
+      GPOS = sck;
+      asm volatile("nop; nop");
+      GPOC = sck;
+    }
+  }
+}
+#else
+void tftPush(const uint16_t* px, int n) { tft.writePixels((uint16_t*)px, n); }
+#endif
+
 // Draw an RGB565 bitmap from flash one row at a time: one address window for the whole
 // image instead of one per pixel (much faster, especially with software SPI).
 void drawLogo(const uint16_t* img, int w, int h, int x, int y) {
@@ -201,7 +224,7 @@ void drawLogo(const uint16_t* img, int w, int h, int x, int y) {
   tft.setAddrWindow(x, y, w, h);
   for (int r = 0; r < h; r++) {
     for (int c = 0; c < w; c++) row[c] = pgm_read_word(img + r * w + c);
-    tft.writePixels(row, w);
+    tftPush(row, w);
     yield();
   }
   tft.endWrite();
@@ -215,20 +238,6 @@ void showSplash() {
   centerText("v" FLAP_FW_VERSION, 117, 1, C_MUTED, C_BG);
 }
 
-// A small card with contactless waves, centred at (cx, cy)
-void drawCardIcon(int cx, int cy, uint16_t color) {
-  tft.drawRoundRect(cx - 26, cy - 16, 44, 32, 4, color);
-  tft.fillRect(cx - 20, cy - 8, 10, 8, C_WARN);           // chip
-  tft.drawFastHLine(cx - 20, cy + 7, 28, color);          // stripe
-  for (int i = 0; i < 3; i++) {                           // waves on the right
-    int r = 6 + i * 5;
-    for (int a = -40; a <= 40; a += 8) {
-      float rad = a * 0.0174533f;
-      tft.drawPixel(cx + 20 + (int)(r * cos(rad)), cy + (int)(r * sin(rad)), color);
-    }
-  }
-}
-
 // Ready / idle screen
 void showReadyScreen() {
   tft.fillScreen(C_BG);
@@ -238,33 +247,87 @@ void showReadyScreen() {
   drawFooter();
 }
 
-// Scanning animation: a bar sweeping under the title
-void drawScanning(int frame) {
-  if (frame == 0) {
-    tft.fillScreen(C_BG);
-    drawHeader("Reading", C_BRAND);
-    drawCardIcon(W() / 2, 62, C_ACCENT);
-  }
-  const int y = 96, bw = 30, track = W() - 20;
-  tft.fillRect(10, y, track, 8, C_PANEL);
-  int pos = abs((frame * 14) % (2 * (track - bw)) - (track - bw));
-  tft.fillRect(10 + pos, y, bw, 8, C_ACCENT);
+// ===================== FLAPPING WING (shown while working) =====================
+// The white wing from the logo beats about its root. Frames are drawn from a Ticker, which
+// runs whenever the main code waits (HTTPS request, phone exchange), so the wing keeps
+// moving the whole time the reader is busy.
+#ifndef FLAP_ICON_COLOR
+#define FLAP_ICON_COLOR 0xFFFF // white
+#endif
+const int FLAP_X = (160 - FLAP_WIN_W) / 2, FLAP_Y = 12, FLAP_TEXT_Y = 86;
+const uint32_t FLAP_FRAME_MS = 70;
+
+Ticker flapTicker;
+volatile bool flapRunning = false;
+uint8_t flapFrame = 0;
+uint16_t flapPal[16]; // C_BG -> FLAP_ICON_COLOR in 16 steps (anti-aliased edges)
+
+uint16_t blend565(uint16_t a, uint16_t b, int t /*0..15*/) {
+  int r = ((a >> 11) * (15 - t) + (b >> 11) * t) / 15;
+  int g = (((a >> 5) & 63) * (15 - t) + ((b >> 5) & 63) * t) / 15;
+  int bl = ((a & 31) * (15 - t) + (b & 31) * t) / 15;
+  return (r << 11) | (g << 5) | bl;
 }
 
-// Sending animation: dots rotating around a circle
-void drawSending(int frame) {
-  const int cx = W() / 2, cy = 70, r = 18;
-  if (frame == 0) {
+// Inverse mapping: for each window pixel find the icon pixel (rotate + unsquash about the root).
+// Integer maths only; no yield()/delay() here because it also runs from the Ticker.
+void drawFlapFrame(uint8_t f) {
+  uint16_t row[FLAP_WIN_W];
+  const int32_t c = (int16_t)pgm_read_word(&FLAP_TABLE[f][0]);
+  const int32_t sn = (int16_t)pgm_read_word(&FLAP_TABLE[f][1]);
+  const int32_t inv = (int16_t)pgm_read_word(&FLAP_TABLE[f][2]);
+  tft.startWrite();
+  tft.setAddrWindow(FLAP_X, FLAP_Y, FLAP_WIN_W, FLAP_WIN_H);
+  for (int wy = 0; wy < FLAP_WIN_H; wy++) {
+    const int32_t dy = wy - FLAP_WIN_PY, dx0 = -FLAP_WIN_PX;
+    int32_t sx = c * dx0 + sn * dy;
+    int32_t sy = -sn * dx0 + c * dy;
+    for (int wx = 0; wx < FLAP_WIN_W; wx++) {
+      const int32_t ix = (sx >> 10) + ICON_PX;
+      const int32_t iy = ((sy * inv) >> 20) + ICON_PY;
+      uint16_t col = C_BG;
+      if (ix >= 0 && ix < ICON_W && iy >= 0 && iy < ICON_H) {
+        const int32_t i = iy * ICON_W + ix;
+        const uint8_t b = pgm_read_byte(&ICON_ALPHA[i >> 1]);
+        col = flapPal[(i & 1) ? (b & 0x0F) : (b >> 4)];
+      }
+      row[wx] = col;
+      sx += c;
+      sy -= sn;
+    }
+    tftPush(row, FLAP_WIN_W);
+  }
+  tft.endWrite();
+}
+
+void flapTick() {
+  if (!flapRunning) return;
+  flapFrame = (flapFrame + 1) % FLAP_FRAMES;
+  drawFlapFrame(flapFrame);
+}
+
+void setFlapText(const char* text) {
+  tft.fillRect(0, FLAP_TEXT_Y, W(), 12, C_BG);
+  centerText(text, FLAP_TEXT_Y + 2, 1, C_ACCENT, C_BG);
+}
+
+// Busy screen with the flapping wing; keeps animating until stopFlap()
+void startFlap(const char* text) {
+  if (!flapRunning) {
+    for (int t = 0; t < 16; t++) flapPal[t] = blend565(C_BG, FLAP_ICON_COLOR, t);
     tft.fillScreen(C_BG);
-    drawHeader("Sending", C_BRAND);
-    centerText("Contacting server", 104, 1, C_MUTED, C_BG);
+    drawFooter();
+    flapFrame = 0;
+    drawFlapFrame(0);
+    flapRunning = true;
+    flapTicker.attach_ms(FLAP_FRAME_MS, flapTick);
   }
-  for (int i = 0; i < 8; i++) {
-    float a = i * 0.785398f; // 45 degrees
-    int x = cx + (int)(r * cos(a)), y = cy + (int)(r * sin(a));
-    int age = (frame - i + 8) % 8; // 0 = newest
-    tft.fillCircle(x, y, 3, age == 0 ? C_ACCENT : age < 3 ? C_MUTED : C_PANEL);
-  }
+  setFlapText(text);
+}
+
+void stopFlap() {
+  flapTicker.detach();
+  flapRunning = false;
 }
 
 // Result screen: coloured header by status, three info lines from the server
@@ -667,6 +730,7 @@ void loop() {
   PhoneTap phone;
   bool isPhone = false;
   if (mfrc522.uid.sak & 0x20) {
+    startFlap("Checking phone...");
     PhoneResult pr = readFlapPhone(phone);
     if (pr == PHONE_OK) {
       isPhone = true;
@@ -674,6 +738,7 @@ void loop() {
       Serial.println("[TAP] Flap phone " + phone.pid + " ctr=" + String(phone.ctr));
     } else if (looksLikePhone()) {
       mfrc522.PICC_HaltA();
+      stopFlap();
       uint16_t c;
       showResult(pr == PHONE_NOT_FLAP ? "unknown" : "error",
                  pr == PHONE_NOT_FLAP ? "Phone card is off" : "Hold phone still",
@@ -691,6 +756,7 @@ void loop() {
   if (uid == lastUid && (now - lastSendTime) < COOLDOWN_MS) {
     mfrc522.PICC_HaltA();
     mfrc522.PCD_StopCrypto1();
+    if (flapRunning) { stopFlap(); showReadyScreen(); }
     delay(100);
     return;
   }
@@ -699,7 +765,7 @@ void loop() {
 
   Serial.println("[TAP] UID: " + uid);
 
-  for (int i = 0; i < 10; i++) { drawScanning(i); delay(40); }
+  startFlap(isPhone ? "Phone verified" : "Card read");
 
   // Build POST payload
 #if ARDUINOJSON_VERSION_MAJOR >= 7
@@ -731,9 +797,11 @@ void loop() {
   Serial.println("[POST] " + String(TAP_URL));
   Serial.println("[PAYLOAD] " + payload);
 
-  for (int i = 0; i < 8; i++) { drawSending(i); delay(70); }
-
+  setFlapText("Checking with server...");
+  unsigned long busyStart = millis();
   String body = httpPost(TAP_URL, payload);
+  while (millis() - busyStart < 700) delay(10); // let the wing flap at least one beat
+  stopFlap();
 
   mfrc522.PICC_HaltA();
   mfrc522.PCD_StopCrypto1();
