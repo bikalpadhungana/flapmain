@@ -217,6 +217,9 @@ Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic
 | `GET` | `/api/v1/stands` | `read:devices` | — |
 | `GET` | `/api/v1/stands/:device_id` | `read:devices` | — |
 | `PUT` | `/api/v1/stands/:device_id` | `write:commands` | `{ "content": { … }, "by": "Ram (Flap Cafe)" }` |
+| `PUT` | `/api/v1/stands/:device_id/logo` | `write:commands` | `{ "w": 40, "h": 40, "rgb565": "<base64>", "alpha": "<base64, optional>", "by": "…" }` |
+| `DELETE` | `/api/v1/stands/:device_id/logo` | `write:commands` | — (back to the Flap logo) |
+| `GET` | `/api/v1/stands/:device_id/logo` | `read:devices` | — → `{ logo: { id, w, h, rgb565, alpha } \| null }` |
 
 `content` (every field optional; missing fields get the default):
 
@@ -230,8 +233,11 @@ Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic
 | `qr` | string | ≤ 250 chars (link, text, or bank / Fonepay / NepalPay EMVCo payment QR); empty = no QR code. In `standard`, up to 100 sits next to the message and a longer one switches to `qr_side`. QR modules are never smaller than 2 px. |
 | `show_logo` | boolean | Flap logo next to the message (not shown with a QR code) |
 | `brightness` | number | 10–100 (%) |
+| `widgets` | string[] | any of `clock` (HH:MM), `date` (e.g. `Mon 1 Dec`): Nepal time drawn and updated every minute by the stand itself (NTP), no republish needed. Shown in the bottom strip (`standard`), at the bottom of the column (`qr_side`) or under the message (`qr_portrait`). Stand firmware 1.3.0+. |
 
 The current maximum is also returned as `limits.qr` by `GET /api/v1/stands`. The stand fonts are English letters, numbers and punctuation only; other characters show as `?` (QR codes accept any text). A stand shows new content within ~4 s. The response (`stand`) has `version` and `shown_version`: when they are equal the stand is showing the latest content; `online` is false when the stand has not checked in for 20 s. Only stands of the key's organisation are visible (`404` otherwise). `updated_by` is saved as `<by> · <key label>`.
+
+**Business logo** (stand firmware 1.3.0+): `w` and `h` 8–48 px; `rgb565` = base64 of `w*h*2` bytes, RGB565 little-endian (low byte first), rows top to bottom; optional `alpha` = base64 of `w*h` bytes (0 transparent … 255 solid). The stand blends it onto the screen background, scales it down where space is short, and shows it wherever the logo goes (`show_logo`). Uploading or removing bumps the stand `version`; `content.logo_id` (read-only, ignored in `PUT … /:device_id`) and `stand.logo` (`{ id, w, h }`) show the current logo. The stand downloads the bitmap only when `logo_id` changes and keeps it in flash. Without a logo the Flap logo is shown.
 
 `GET /api/v1/devices/:device_id` returns `device_type: "dynamic_stand"` for these devices.
 

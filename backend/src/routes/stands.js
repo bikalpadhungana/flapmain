@@ -8,13 +8,19 @@
 //   GET /stands                    stands with content, online status, shown version  [read:devices]
 //   GET /stands/:device_id         one stand                                          [read:devices]
 //   PUT /stands/:device_id         { content, by? }  save + publish (version + 1)     [write:commands]
+//   PUT /stands/:device_id/logo    { rgb565, w, h, alpha?, by? } business logo        [write:commands]
+//   DELETE /stands/:device_id/logo back to the Flap logo                              [write:commands]
+//   GET /stands/:device_id/logo    { logo: { id, w, h, rgb565, alpha } | null }       [read:devices]
 // A partner (e.g. Flap, for a business's stand) passes `by` = the person who made the change;
 // it is saved as "<by> · <key label>".
 //
 // Stand (X-Device-Key = the stand's OWN key):
 //   GET /stands/poll?device_id=&v=  -> { changed: false } | { changed: true, version, content }
+//   GET /stands/logo?device_id=     -> binary logo: RGB565 LE (w*h*2) then alpha (w*h) if X-Logo-Alpha: 1
+//                                      headers X-Logo-Id, X-Logo-W, X-Logo-H; 404 when there is none
 
 const express = require('express');
+const crypto = require('crypto');
 const Device = require('../models/Device');
 const DeviceType = require('../models/DeviceType');
 const { authenticateUserOrKeyScope, checkDeviceKey, extractDeviceKey } = require('../middleware/auth');
@@ -31,6 +37,11 @@ const LAYOUTS = ['standard', 'qr_side', 'qr_portrait'];
 // Counted in UTF-8 bytes too, so a version-10 QR (271 bytes) always holds it.
 const LIMITS = { title: 24, message: 160, footer: 32, qr: 250 };
 const QR_INLINE_MAX = 100;
+// Live widgets drawn by the stand itself (Nepal time from NTP), firmware 1.3.0+
+const WIDGETS = ['clock', 'date'];
+// Business logo: raw RGB565 (little-endian, as the ESP32 stores uint16), 8-48 px a side
+const LOGO_MIN = 8, LOGO_MAX = 48;
+const NO_LOGO_DATA = '-stand.logo.rgb -stand.logo.alpha';
 
 const DEFAULT_CONTENT = {
   theme: 'brand',
@@ -41,6 +52,7 @@ const DEFAULT_CONTENT = {
   qr: '',
   show_logo: true,
   brightness: 100,
+  widgets: [],
 };
 
 /** Register the dynamic_stand device type once (the Devices page lists types from the registry). */
@@ -64,7 +76,8 @@ const emit = (req, name, data) => {
   if (io) io.emit(name, data);
 };
 
-const contentOf = (d) => ({ ...DEFAULT_CONTENT, ...(d.stand?.content || {}) });
+// logo_id is not saved in the content: it comes from the uploaded logo (empty = Flap logo)
+const contentOf = (d) => ({ ...DEFAULT_CONTENT, ...(d.stand?.content || {}), logo_id: d.stand?.logo?.id || '' });
 // Version 1 = the default content of a stand never edited in the dashboard; the stand sends
 // v=0 when it has nothing cached, so it always gets something to show.
 const versionOf = (d) => d.stand?.version || 1;
@@ -84,6 +97,7 @@ const toClientStand = (d) => {
     last_poll: lastPoll,
     online: !!lastPoll && Date.now() - lastPoll.getTime() < ONLINE_MS,
     firmware: d.firmware?.version || '',
+    logo: d.stand?.logo?.id ? { id: d.stand.logo.id, w: d.stand.logo.w, h: d.stand.logo.h, updated_at: d.stand.logo.updated_at } : null,
   };
 };
 
@@ -108,6 +122,12 @@ const cleanContent = (input) => {
     out.layout = input.layout;
   }
   if (input.show_logo !== undefined) out.show_logo = !!input.show_logo;
+  if (input.widgets !== undefined) {
+    if (!Array.isArray(input.widgets) || input.widgets.some((w) => !WIDGETS.includes(w))) {
+      return { error: `widgets must be a list of ${WIDGETS.join(', ')}` };
+    }
+    out.widgets = WIDGETS.filter((w) => input.widgets.includes(w)); // known order, no duplicates
+  }
   if (input.brightness !== undefined) {
     const b = Math.round(Number(input.brightness));
     if (!Number.isFinite(b) || b < 10 || b > 100) return { error: 'brightness must be 10-100' };
@@ -115,6 +135,9 @@ const cleanContent = (input) => {
   }
   return { content: out };
 };
+
+const OPTIONS = { themes: THEMES, layouts: LAYOUTS, widgets: WIDGETS, limits: LIMITS, qr_inline_max: QR_INLINE_MAX,
+  logo: { min: LOGO_MIN, max: LOGO_MAX, format: 'rgb565le', alpha: 'optional, 8-bit, w*h bytes' } };
 
 const userName = (u) => (u && (u.name || u.username || u.email)) || 'dashboard';
 /** Who changed it: the dashboard user, or "<person> · <partner key label>" for a partner key. */
@@ -127,13 +150,13 @@ const requester = (req) => {
 // ─── Dashboard / partner ──────────────────────────────────────────────────────
 
 router.get('/', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
-  const stands = await Device.find({ org_id: req.org_id, device_type: STAND_TYPE }).sort({ name: 1 }).lean();
-  res.json({ status: 'success', stands: stands.map(toClientStand), themes: THEMES, layouts: LAYOUTS, limits: LIMITS, qr_inline_max: QR_INLINE_MAX });
+  const stands = await Device.find({ org_id: req.org_id, device_type: STAND_TYPE }).select(NO_LOGO_DATA).sort({ name: 1 }).lean();
+  res.json({ status: 'success', stands: stands.map(toClientStand), ...OPTIONS });
 });
 
 router.put('/:device_id', authenticateUserOrKeyScope('write:commands'), async (req, res) => {
   try {
-    const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE });
+    const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).select(NO_LOGO_DATA);
     if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
     const { content, error } = cleanContent(req.body?.content);
     if (error) return res.status(400).json({ status: 'error', message: error });
@@ -154,20 +177,110 @@ router.put('/:device_id', authenticateUserOrKeyScope('write:commands'), async (r
   }
 });
 
+// ─── Business logo ────────────────────────────────────────────────────────────
+
+const decodeB64 = (v) => (typeof v === 'string' && /^[A-Za-z0-9+/=\s]*$/.test(v) ? Buffer.from(v, 'base64') : null);
+
+const saveLogo = async (req, res, logo) => {
+  const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE });
+  if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
+  device.set('stand.logo', logo);
+  device.set('stand.version', versionOf(device) + 1); // the stand picks up the new logo_id
+  device.set('stand.updated_at', new Date());
+  device.set('stand.updated_by', requester(req));
+  await device.save();
+  const stand = toClientStand(device);
+  emit(req, 'stand_status', stand);
+  res.json({ status: 'success', message: logo.id ? 'Logo saved.' : 'Logo removed; the stand shows the Flap logo.', stand });
+};
+
+router.put('/:device_id/logo', authenticateUserOrKeyScope('write:commands'), async (req, res) => {
+  try {
+    const w = Number(req.body?.w), h = Number(req.body?.h);
+    if (![w, h].every((n) => Number.isInteger(n) && n >= LOGO_MIN && n <= LOGO_MAX)) {
+      return res.status(400).json({ status: 'error', message: `w and h must be whole numbers from ${LOGO_MIN} to ${LOGO_MAX}` });
+    }
+    const rgb = decodeB64(req.body?.rgb565);
+    if (!rgb || rgb.length !== w * h * 2) {
+      return res.status(400).json({ status: 'error', message: `rgb565 must be base64 of w*h*2 = ${w * h * 2} bytes (RGB565, little-endian)` });
+    }
+    let alpha = null;
+    if (req.body?.alpha !== undefined && req.body?.alpha !== null && req.body?.alpha !== '') {
+      alpha = decodeB64(req.body.alpha);
+      if (!alpha || alpha.length !== w * h) {
+        return res.status(400).json({ status: 'error', message: `alpha must be base64 of w*h = ${w * h} bytes (0 = transparent, 255 = solid)` });
+      }
+    }
+    const id = crypto.createHash('sha1').update(`${w}x${h}`).update(rgb).update(alpha || Buffer.alloc(0)).digest('hex').slice(0, 12);
+    await saveLogo(req, res, { id, w, h, rgb, alpha, updated_at: new Date() });
+  } catch (err) {
+    console.error('[STAND] Logo save failed:', err);
+    res.status(500).json({ status: 'error', message: 'Could not save the logo' });
+  }
+});
+
+router.delete('/:device_id/logo', authenticateUserOrKeyScope('write:commands'), async (req, res) => {
+  try {
+    await saveLogo(req, res, { id: '', w: 0, h: 0, rgb: null, alpha: null, updated_at: new Date() });
+  } catch (err) {
+    console.error('[STAND] Logo delete failed:', err);
+    res.status(500).json({ status: 'error', message: 'Could not remove the logo' });
+  }
+});
+
+router.get('/:device_id/logo', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
+  const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).lean();
+  if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
+  const l = device.stand?.logo;
+  const buf = (b) => (b ? Buffer.from(b.buffer || b).toString('base64') : null);
+  res.json({ status: 'success', logo: l?.id ? { id: l.id, w: l.w, h: l.h, rgb565: buf(l.rgb), alpha: buf(l.alpha) } : null });
+});
+
 // ─── Stand hardware ───────────────────────────────────────────────────────────
+
+/** Stand's own key + active, or sends the error and returns null. */
+const authStand = async (req, res, select) => {
+  const deviceId = String(req.query.device_id ?? '').slice(0, 80);
+  let q = deviceId ? Device.findOne({ device_id: deviceId, device_type: STAND_TYPE }) : null;
+  if (q && select) q = q.select(select);
+  const device = q ? await q : null;
+  if (!device) {
+    res.status(404).json({ status: 'error', message: `Stand "${deviceId}" is not registered as a dynamic_stand` });
+    return null;
+  }
+  const check = await checkDeviceKey(device, extractDeviceKey(req));
+  if (!check.ok || check.via !== 'own-key') {
+    console.warn(`[STAND] Rejected ${req.path} for ${deviceId} from ${req.ip} (${check.via})`);
+    res.status(401).json({ status: 'error', message: 'Invalid device key' });
+    return null;
+  }
+  if (device.activation_status !== 'active') {
+    res.status(403).json({ status: 'error', message: 'Stand is not active' });
+    return null;
+  }
+  return device;
+};
+
+// Binary logo for the stand (declared before /:device_id routes)
+router.get('/logo', async (req, res) => {
+  try {
+    const device = await authStand(req, res);
+    if (!device) return;
+    const l = device.stand?.logo;
+    if (!l?.id || !l.rgb) return res.status(404).json({ status: 'error', message: 'No business logo' });
+    const body = l.alpha ? Buffer.concat([l.rgb, l.alpha]) : l.rgb;
+    res.set({ 'Content-Type': 'application/octet-stream', 'X-Logo-Id': l.id, 'X-Logo-W': String(l.w), 'X-Logo-H': String(l.h), 'X-Logo-Alpha': l.alpha ? '1' : '0', 'Content-Length': String(body.length) });
+    res.end(body);
+  } catch (err) {
+    console.error('[STAND] Logo download failed:', err);
+    res.status(500).json({ status: 'error' });
+  }
+});
 
 router.get('/poll', async (req, res) => {
   try {
-    const deviceId = String(req.query.device_id ?? '').slice(0, 80);
-    const device = deviceId ? await Device.findOne({ device_id: deviceId, device_type: STAND_TYPE }) : null;
-    if (!device) return res.status(404).json({ status: 'error', message: `Stand "${deviceId}" is not registered as a dynamic_stand` });
-
-    const check = await checkDeviceKey(device, extractDeviceKey(req));
-    if (!check.ok || check.via !== 'own-key') {
-      console.warn(`[STAND] Rejected poll for ${deviceId} from ${req.ip} (${check.via})`);
-      return res.status(401).json({ status: 'error', message: 'Invalid device key' });
-    }
-    if (device.activation_status !== 'active') return res.status(403).json({ status: 'error', message: 'Stand is not active' });
+    const device = await authStand(req, res, NO_LOGO_DATA);
+    if (!device) return;
 
     const wasOffline = !toClientStand(device).online;
     const shown = Math.max(0, parseInt(req.query.v, 10) || 0);
@@ -190,9 +303,9 @@ router.get('/poll', async (req, res) => {
 
 // Declared after /poll so "poll" is never taken for a device ID
 router.get('/:device_id', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
-  const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).lean();
+  const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).select(NO_LOGO_DATA).lean();
   if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
-  res.json({ status: 'success', stand: toClientStand(device), themes: THEMES, layouts: LAYOUTS, limits: LIMITS });
+  res.json({ status: 'success', stand: toClientStand(device), ...OPTIONS });
 });
 
 module.exports = router;

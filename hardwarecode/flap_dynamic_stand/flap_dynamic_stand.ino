@@ -19,6 +19,9 @@
  *  - qr_side:     landscape, big QR on white at the left, logo / title / message at the right
  *  - qr_portrait: stand mounted upright (payment standee): title bar, big QR, message below
  * QR codes up to 250 characters (bank / Fonepay / NepalPay payment QRs), never under 2 px per module.
+ * Business logo (uploaded in the dashboard / Flap): downloaded when its id changes, kept in
+ * flash, drawn instead of the Flap logo. Widgets "clock" / "date": Nepal time from NTP,
+ * redrawn every minute without a new publish.
  *
  * WIRING (ESP32 DevKit, hardware SPI):
  *   1.8" TFT (ST7735)
@@ -58,9 +61,12 @@
 #ifndef STAND_POLL_MS
 #define STAND_POLL_MS 4000
 #endif
+#ifndef STAND_TZ
+#define STAND_TZ "<+0545>-5:45" // Nepal (UTC+5:45) for the clock / date widgets
+#endif
 
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.2.0"
+#define FLAP_FW_VERSION "1.3.0"
 #endif
 #define FLAP_OTA_BOARD "flap_dynamic_stand"
 #include "flap_ota.h"
@@ -97,7 +103,20 @@ long shownVersion = 0;      // 0 = nothing yet
 unsigned long lastPoll = 0, lastPollOk = 0;
 bool offlineShown = false;
 uint16_t dotBg = 0;         // colour under the offline dot on the current screen
-const unsigned QR_INLINE_MAX = 100; // longer QR text -> full-screen QR
+const unsigned QR_INLINE_MAX = 100; // longer QR text -> qr_side layout
+
+// Business logo (max 48x48, RGB565 + optional 8-bit alpha), cached in flash
+const int BIZ_LOGO_MAX = 48;
+uint16_t bizLogoPx[BIZ_LOGO_MAX * BIZ_LOGO_MAX];
+uint8_t bizLogoA[BIZ_LOGO_MAX * BIZ_LOGO_MAX];
+int bizLogoW = 0, bizLogoH = 0;
+bool bizLogoHasAlpha = false;
+String bizLogoId = "";
+
+// Clock / date widgets: drawn into one area of the current screen, redrawn every minute
+struct WidgetArea { bool on; int x, y, w, lines; uint16_t bg, color; bool center; };
+WidgetArea widgetArea = { false, 0, 0, 0, 1, 0, 0, true };
+bool widgetClock = false, widgetDate = false;
 
 // ===================== THEMES & FONTS =====================
 // Types used in function signatures must come before the first function (Arduino prototypes).
@@ -173,6 +192,90 @@ void drawLogo(int x, int y, uint16_t bg) {
     tft.writePixels(row, STAND_LOGO_W);
   }
   tft.endWrite();
+}
+
+uint16_t blend565a(uint16_t bg, uint16_t fg, uint8_t a /*0..255*/) {
+  int r = ((bg >> 11) * (255 - a) + (fg >> 11) * a) / 255;
+  int g = (((bg >> 5) & 63) * (255 - a) + ((fg >> 5) & 63) * a) / 255;
+  int b = ((bg & 31) * (255 - a) + (fg & 31) * a) / 255;
+  return (r << 11) | (g << 5) | b;
+}
+
+// Size the logo is drawn at inside a box (never enlarged, keeps its shape)
+void brandLogoSize(int boxW, int boxH, int& w, int& h) {
+  int lw = bizLogoId.length() ? bizLogoW : STAND_LOGO_W, lh = bizLogoId.length() ? bizLogoH : STAND_LOGO_H;
+  w = lw; h = lh;
+  if (w > boxW) { h = h * boxW / w; w = boxW; }
+  if (h > boxH) { w = w * boxH / h; h = boxH; }
+}
+
+// The business logo if one was uploaded, otherwise the Flap logo; scaled down (nearest pixel)
+// to fit boxW x boxH and centred in it. Returns the drawn height.
+int drawBrandLogo(int x, int y, int boxW, int boxH, uint16_t bg) {
+  bool biz = bizLogoId.length() > 0;
+  int lw = biz ? bizLogoW : STAND_LOGO_W, lh = biz ? bizLogoH : STAND_LOGO_H;
+  int w, h;
+  brandLogoSize(boxW, boxH, w, h);
+  if (w < 4 || h < 4) return 0;
+  int ox = x + (boxW - w) / 2, oy = y + (boxH - h) / 2;
+  uint16_t row[BIZ_LOGO_MAX];
+  tft.startWrite();
+  tft.setAddrWindow(ox, oy, w, h);
+  for (int r = 0; r < h; r++) {
+    int sr = r * lh / h;
+    for (int c = 0; c < w; c++) {
+      int i = sr * lw + c * lw / w;
+      if (biz) {
+        row[c] = bizLogoHasAlpha ? blend565a(bg, bizLogoPx[i], bizLogoA[i]) : bizLogoPx[i];
+      } else {
+        uint8_t b = pgm_read_byte(&STAND_LOGO_A[i >> 1]);
+        row[c] = blend565(bg, pgm_read_word(&STAND_LOGO[i]), (i & 1) ? (b & 0x0F) : (b >> 4));
+      }
+    }
+    tft.writePixels(row, w);
+  }
+  tft.endWrite();
+  return h;
+}
+
+// ---- Clock / date widgets ----
+const char* DAYS[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+const char* MONTHS[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+// Lines the widgets need in a column of width w (clock + date side by side when they fit)
+int widgetLinesFor(int w) {
+  if (!widgetClock && !widgetDate) return 0;
+  if (widgetClock && widgetDate && w < 17 * 6) return 2; // "10:45  Mon 12 Dec"
+  return 1;
+}
+
+void setWidgetArea(int x, int y, int w, int lines, uint16_t bg, uint16_t color, bool center) {
+  widgetArea = { lines > 0, x, y, w, lines, bg, color, center };
+}
+
+void drawWidgets() {
+  if (!widgetArea.on) return;
+  WidgetArea& a = widgetArea;
+  tft.setFont(nullptr);
+  tft.setTextSize(1);
+  tft.fillRect(a.x, a.y, a.w, a.lines * 10, a.bg);
+  struct tm t;
+  bool synced = getLocalTime(&t, 0);
+  char clock[8] = "--:--", date[16] = "";
+  if (synced) {
+    snprintf(clock, sizeof(clock), "%02d:%02d", t.tm_hour, t.tm_min);
+    if (a.w >= 10 * 6) snprintf(date, sizeof(date), "%s %d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
+    else snprintf(date, sizeof(date), "%d %s", t.tm_mday, MONTHS[t.tm_mon]);
+  }
+  String lines[2];
+  if (a.lines == 2) { lines[0] = clock; lines[1] = date; }
+  else lines[0] = String(widgetClock ? clock : "") + (widgetClock && widgetDate && date[0] ? "  " : "") + (widgetDate ? date : "");
+  tft.setTextColor(a.color);
+  for (int i = 0; i < a.lines; i++) {
+    int tw = lines[i].length() * 6;
+    tft.setCursor(a.center ? a.x + (a.w - tw) / 2 : a.x + a.w - tw, a.y + i * 10 + 1);
+    tft.print(lines[i]);
+  }
 }
 
 // Text width with the current font
@@ -320,18 +423,23 @@ bool renderQrSide(const Theme& t, const String& title, const String& message, co
   if (!drawEncodedQr(4, (H() - qrW) / 2, qrW, 0)) return false;
   int colX = 4 + qrW + 5, colW = W() - colX - 3;
   int y = 6;
-  if (showLogo && colW >= STAND_LOGO_W) {
-    drawLogo(colX + (colW - STAND_LOGO_W) / 2, y, 0xFFFF);
-    y += STAND_LOGO_H + 6;
+  if (showLogo && colW >= 24) {
+    int lw, lh;
+    brandLogoSize(colW, 48, lw, lh);
+    if (drawBrandLogo(colX, y, colW, lh, 0xFFFF)) y += lh + 6;
   }
   tft.fillRect(colX, y, colW, 2, t.header);    // theme accent line
   y += 6;
   y = drawSmallText(title, colX, y, colW, 3, titleOnWhite(t));
   if (title.length()) y += 4;
+  int wLines = widgetLinesFor(colW);
   int footerLines = footer.length() ? 2 : 0;
-  int msgLines = (H() - 4 - footerLines * 10 - y) / 10;
+  int bottomY = H() - 3 - wLines * 10;          // widgets on the last line(s) of the column
+  int msgLines = (bottomY - footerLines * 10 - y) / 10;
   y = drawSmallText(message, colX, y, colW, msgLines, 0x18E3);
-  drawSmallText(footer, colX, H() - 3 - footerLines * 10, colW, footerLines, 0x6B4D);
+  drawSmallText(footer, colX, bottomY - footerLines * 10, colW, footerLines, 0x6B4D);
+  setWidgetArea(colX, bottomY, colW, wLines, 0xFFFF, titleOnWhite(t), true);
+  drawWidgets();
   return true;
 }
 
@@ -344,7 +452,8 @@ bool renderQrPortrait(const Theme& t, const String& title, const String& message
   if (!n) return false;
   const int need = (n + 2) * 2;                // smallest QR: 2 px per module, 1-module border
   int header = title.length() ? 22 : 0;
-  int textLines = (message.length() ? 2 : 0) + (footer.length() ? 1 : 0);
+  int wLines = widgetLinesFor(W() - 4) ? 1 : 0;  // 128 px fits clock + date on one line
+  int textLines = (message.length() ? 2 : 0) + wLines + (footer.length() ? 1 : 0);
   // shrink the text area (then the title bar) until the QR fits
   while (textLines > 0 && header + need + textLines * 10 + 6 > H()) textLines--;
   if (header + need > H()) header = 0;
@@ -362,9 +471,13 @@ bool renderQrPortrait(const Theme& t, const String& title, const String& message
   if (!drawEncodedQr((W() - size) / 2, qrTop + (qrH - size) / 2, size, 1)) return false;
   if (textLines) {
     int y = qrTop + qrH + 3;
-    int footerLines = (footer.length() && textLines > (message.length() ? 2 : 0)) ? 1 : 0; // message first
-    int msgLines = textLines - footerLines;
+    // what is dropped first when space is short: footer, then widgets, then message lines
+    int left = textLines;
+    int msgLines = min(left, message.length() ? 2 : 0); left -= msgLines;
+    int wl = min(left, wLines); left -= wl;
+    int footerLines = min(left, footer.length() ? 1 : 0);
     y = drawSmallText(message, 2, y, W() - 4, msgLines, t.text);
+    if (wl) { setWidgetArea(2, y, W() - 4, 1, t.bg, t.text, true); drawWidgets(); y += 10; }
     drawSmallText(footer, 2, y, W() - 4, footerLines, t.muted);
   }
   return true;
@@ -404,6 +517,13 @@ void renderContent() {
   bool showLogo = doc["show_logo"] | true;
   setBrightness(doc["brightness"] | 100);
   offlineShown = false;
+  widgetClock = widgetDate = false;
+  for (JsonVariant w : doc["widgets"].as<JsonArray>()) {
+    String name = w.as<String>();
+    if (name == "clock") widgetClock = true;
+    if (name == "date") widgetDate = true;
+  }
+  widgetArea.on = false;
 
   // Payment layouts (need a QR); a long QR in the standard layout uses the side layout
   if (qrText.length() && layout == "qr_portrait") {
@@ -431,14 +551,25 @@ void renderContent() {
     tft.setFont(nullptr);
     top = 24;
   }
-  if (footer.length()) {
+  bool widgets = widgetClock || widgetDate;
+  if (footer.length() || widgets) {
+    // bottom strip: footer (left, or centred alone) and widgets (right, or centred alone)
     bottom = H() - 13;
     tft.drawFastHLine(6, bottom, W() - 12, t.muted);
-    tft.setTextSize(1);
-    tft.setTextColor(t.muted);
-    String s = footer.substring(0, W() / 6);
-    tft.setCursor((W() - (int)s.length() * 6) / 2, bottom + 3);
-    tft.print(s);
+    int ww = widgets ? ((widgetClock && widgetDate) ? 17 : (widgetDate ? 10 : 5)) * 6 : 0;
+    if (footer.length()) {
+      tft.setTextSize(1);
+      tft.setTextColor(t.muted);
+      int maxChars = (W() - 12 - (ww ? ww + 6 : 0)) / 6;
+      String s = footer.substring(0, maxChars);
+      tft.setCursor(ww ? 6 : (W() - (int)s.length() * 6) / 2, bottom + 3);
+      tft.print(s);
+    }
+    if (widgets) {
+      if (footer.length()) setWidgetArea(W() - 6 - ww, bottom + 2, ww, 1, t.bg, t.muted, false);
+      else setWidgetArea(6, bottom + 2, W() - 12, 1, t.bg, t.muted, true);
+      drawWidgets();
+    }
   }
 
   int bodyY = top + 3, bodyH = bottom - bodyY - 3;
@@ -455,8 +586,10 @@ void renderContent() {
       return;
     }
   } else if (showLogo) {
-    drawLogo(6, bodyY + (bodyH - STAND_LOGO_H) / 2, t.bg);
-    textX = 6 + STAND_LOGO_W + 6;
+    int lw, lh;
+    brandLogoSize(48, bodyH, lw, lh);
+    drawBrandLogo(6, bodyY, lw, bodyH, t.bg);
+    textX = 6 + lw + 6;
     textW = W() - textX - 6;
   }
   drawMessage(message, textX, bodyY, textW, bodyH, t.text);
@@ -481,6 +614,75 @@ String apiUrl(const String& path) {
   String b = FLAPMAIN_SERVER;
   while (b.endsWith("/")) b.remove(b.length() - 1);
   return b + path;
+}
+
+// ---- Business logo download / flash cache ----
+void loadCachedLogo() {
+  bizLogoId = prefs.getString("logo_id", "");
+  bizLogoW = prefs.getInt("logo_w", 0);
+  bizLogoH = prefs.getInt("logo_h", 0);
+  bizLogoHasAlpha = prefs.getBool("logo_a", false);
+  size_t n = (size_t)bizLogoW * bizLogoH;
+  if (!bizLogoId.length() || n == 0 || bizLogoW > BIZ_LOGO_MAX || bizLogoH > BIZ_LOGO_MAX ||
+      prefs.getBytes("logo_px", bizLogoPx, n * 2) != n * 2 ||
+      (bizLogoHasAlpha && prefs.getBytes("logo_al", bizLogoA, n) != n)) {
+    bizLogoId = "";
+  }
+}
+
+void clearLogo() {
+  bizLogoId = "";
+  prefs.remove("logo_id");
+  prefs.remove("logo_px");
+  prefs.remove("logo_al");
+}
+
+// Download the business logo; keeps the old one if anything goes wrong
+bool fetchLogo(const String& wantId) {
+  WiFiClientSecure secure;
+  WiFiClient plain;
+  HTTPClient http;
+  String url = apiUrl("/v1/stands/logo?device_id=" + String(FLAPMAIN_DEVICE_ID));
+  bool ok = url.startsWith("https") ? (secure.setInsecure(), http.begin(secure, url)) : http.begin(plain, url);
+  if (!ok) return false;
+  const char* keys[] = { "X-Logo-Id", "X-Logo-W", "X-Logo-H", "X-Logo-Alpha" };
+  http.collectHeaders(keys, 4);
+  http.addHeader("X-Device-Key", FLAPMAIN_DEVICE_KEY);
+  http.setTimeout(8000);
+  int code = http.GET();
+  if (code == 404) { http.end(); clearLogo(); return true; } // removed meanwhile
+  if (code != 200) { Serial.printf("[STAND] Logo download failed: HTTP %d\n", code); http.end(); return false; }
+  int w = http.header("X-Logo-W").toInt(), h = http.header("X-Logo-H").toInt();
+  bool alpha = http.header("X-Logo-Alpha") == "1";
+  String id = http.header("X-Logo-Id");
+  size_t n = (size_t)w * h, want = n * 2 + (alpha ? n : 0);
+  if (w < 1 || h < 1 || w > BIZ_LOGO_MAX || h > BIZ_LOGO_MAX || http.getSize() != (int)want) {
+    Serial.println("[STAND] Logo has an unexpected size");
+    http.end();
+    return false;
+  }
+  static uint8_t buf[BIZ_LOGO_MAX * BIZ_LOGO_MAX * 3];
+  WiFiClient* stream = http.getStreamPtr();
+  size_t got = 0;
+  unsigned long start = millis();
+  while (got < want && millis() - start < 8000) {
+    int a = stream->available();
+    if (a > 0) got += stream->readBytes(buf + got, min((size_t)a, want - got));
+    else delay(2);
+  }
+  http.end();
+  if (got != want) { Serial.println("[STAND] Logo download incomplete"); return false; }
+  memcpy(bizLogoPx, buf, n * 2);      // RGB565 little-endian = ESP32 uint16 order
+  if (alpha) memcpy(bizLogoA, buf + n * 2, n);
+  bizLogoW = w; bizLogoH = h; bizLogoHasAlpha = alpha; bizLogoId = id.length() ? id : wantId;
+  prefs.putString("logo_id", bizLogoId);
+  prefs.putInt("logo_w", w);
+  prefs.putInt("logo_h", h);
+  prefs.putBool("logo_a", alpha);
+  prefs.putBytes("logo_px", bizLogoPx, n * 2);
+  if (alpha) prefs.putBytes("logo_al", bizLogoA, n); else prefs.remove("logo_al");
+  Serial.printf("[STAND] Business logo %s (%dx%d) saved\n", bizLogoId.c_str(), w, h);
+  return true;
 }
 
 void pollServer() {
@@ -525,6 +727,16 @@ void pollServer() {
     return;
   }
 
+  // Business logo: download only when its id changed ("" = back to the Flap logo)
+  String logoId = doc["content"]["logo_id"] | "";
+  static int logoFails = 0;
+  if (logoId != bizLogoId) {
+    if (!logoId.length()) clearLogo();
+    else if (!fetchLogo(logoId) && ++logoFails < 3) return; // retry on the next polls
+    // after 3 failures: show the new content anyway (old / Flap logo); the next publish retries
+  }
+  logoFails = 0;
+
   String content;
   serializeJson(doc["content"], content);
   long version = doc["version"] | 0L;
@@ -550,6 +762,7 @@ void setup() {
 
   // Last content from flash: shown immediately, even without Wi-Fi
   prefs.begin("stand", false);
+  loadCachedLogo();
   contentJson = prefs.getString("content", "");
   shownVersion = contentJson.length() ? prefs.getLong("version", 0) : 0;
   if (shownVersion > 0) {
@@ -569,12 +782,26 @@ void setup() {
 void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     static bool announced = false;
-    if (!announced) { announced = true; Serial.printf("[Wi-Fi] Connected, IP %s\n", WiFi.localIP().toString().c_str()); }
+    if (!announced) {
+      announced = true;
+      Serial.printf("[Wi-Fi] Connected, IP %s\n", WiFi.localIP().toString().c_str());
+      configTzTime(STAND_TZ, "pool.ntp.org", "time.google.com"); // clock / date widgets
+    }
     if (millis() - lastPoll >= STAND_POLL_MS || lastPoll == 0) {
       lastPoll = millis();
       pollServer();
     }
     FlapOta::loop();
+  }
+
+  // Clock / date widgets: redraw when the minute changes (and once the time is synced)
+  static unsigned long lastTick = 0;
+  static int lastMinute = -1;
+  if (widgetArea.on && millis() - lastTick >= 1000) {
+    lastTick = millis();
+    struct tm t;
+    int minute = getLocalTime(&t, 0) ? t.tm_min : -1;
+    if (minute != lastMinute) { lastMinute = minute; drawWidgets(); }
   }
 
   // Red dot when the server has not answered for 30 s (content stays on screen)

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { io } from 'socket.io-client';
-import { MonitorSmartphone, RefreshCw, Wifi, WifiOff, Send, CheckCircle2, Clock } from 'lucide-react';
+import { MonitorSmartphone, RefreshCw, Wifi, WifiOff, Send, CheckCircle2, Clock, ImagePlus, Trash2 } from 'lucide-react';
 import { API_BASE_URL, authHeaders, socketOptions } from '../config';
 
 const API = `${API_BASE_URL}/v1/stands`;
@@ -22,6 +22,87 @@ const LAYOUTS = {
   qr_portrait: 'Payment standee: big QR (portrait, stand upright)',
 };
 const NON_ASCII = /[^\x20-\x7E\n]/;
+const LOGO_MAX = 48; // business logo: up to 48x48, RGB565 + alpha (stand firmware 1.3.0+)
+
+// ─── Business logo + widgets (mirror drawBrandLogo() / drawWidgets() in the firmware) ──────
+// logos = { flap: <img of flapmainlogo.png>, biz: { canvas, w, h } | null }
+function fitLogo(logos, boxW, boxH) {
+  let w = logos.biz ? logos.biz.w : 40, h = logos.biz ? logos.biz.h : 40;
+  if (w > boxW) { h = Math.floor((h * boxW) / w); w = boxW; }
+  if (h > boxH) { w = Math.floor((w * boxH) / h); h = boxH; }
+  return [w, h];
+}
+function drawBrandLogo(ctx, logos, x, y, boxW, boxH) {
+  const [w, h] = fitLogo(logos, boxW, boxH);
+  if (w < 4 || h < 4) return 0;
+  const ox = x + (boxW - w) / 2, oy = y + (boxH - h) / 2;
+  if (logos.biz) {
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(logos.biz.canvas, 0, 0, logos.biz.w, logos.biz.h, ox, oy, w, h);
+    ctx.imageSmoothingEnabled = true;
+  } else if (logos.flap) {
+    ctx.drawImage(logos.flap, 120, 112, 800, 800, ox, oy, w, h);
+  }
+  return h;
+}
+const nepalNow = () => {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kathmandu', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short', day: 'numeric', month: 'short' })
+    .formatToParts(new Date()).map((p) => [p.type, p.value]));
+  return { clock: `${parts.hour}:${parts.minute}`, long: `${parts.weekday} ${parts.day} ${parts.month}`, short: `${parts.day} ${parts.month}` };
+};
+const widgetLinesFor = (c, w) => {
+  const clock = (c.widgets || []).includes('clock'), date = (c.widgets || []).includes('date');
+  if (!clock && !date) return 0;
+  return clock && date && w < 17 * 6 ? 2 : 1;
+};
+function drawWidgets(ctx, c, x, y, w, lines, color, center = true) {
+  if (!lines) return;
+  const clock = (c.widgets || []).includes('clock'), date = (c.widgets || []).includes('date');
+  const now = nepalNow(), d = w >= 60 ? now.long : now.short;
+  const rows = lines === 2 ? [now.clock, d] : [[clock && now.clock, date && d].filter(Boolean).join('  ')];
+  ctx.font = MSG_FONTS[2][0]; ctx.fillStyle = color;
+  rows.forEach((r, i) => ctx.fillText(r, center ? x + (w - ctx.measureText(r).width) / 2 : x + w - ctx.measureText(r).width, y + i * 10 + 8));
+}
+
+// Resize an image to fit 48x48 and convert it to RGB565 (little-endian) + 8-bit alpha, base64
+async function imageToStandLogo(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, fail) => { const i = new Image(); i.onload = () => ok(i); i.onerror = fail; i.src = url; });
+    const scale = Math.min(1, LOGO_MAX / Math.max(img.width, img.height));
+    const w = Math.max(8, Math.round(img.width * scale)), h = Math.max(8, Math.round(img.height * scale));
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const cx = cv.getContext('2d'); cx.drawImage(img, 0, 0, w, h);
+    const px = cx.getImageData(0, 0, w, h).data;
+    const rgb = new Uint8Array(w * h * 2), alpha = new Uint8Array(w * h);
+    let transparent = false;
+    for (let i = 0; i < w * h; i++) {
+      const v = ((px[i * 4] & 0xf8) << 8) | ((px[i * 4 + 1] & 0xfc) << 3) | (px[i * 4 + 2] >> 3);
+      rgb[i * 2] = v & 0xff; rgb[i * 2 + 1] = v >> 8;
+      alpha[i] = px[i * 4 + 3];
+      if (alpha[i] < 255) transparent = true;
+    }
+    const b64 = (a) => btoa(Array.from(a, (x) => String.fromCharCode(x)).join(''));
+    return { w, h, rgb565: b64(rgb), alpha: transparent ? b64(alpha) : undefined };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Server logo { w, h, rgb565, alpha } -> canvas for the preview
+function standLogoToCanvas(l) {
+  const rgb = Uint8Array.from(atob(l.rgb565), (c) => c.charCodeAt(0));
+  const alpha = l.alpha ? Uint8Array.from(atob(l.alpha), (c) => c.charCodeAt(0)) : null;
+  const cv = document.createElement('canvas'); cv.width = l.w; cv.height = l.h;
+  const cx = cv.getContext('2d'), img = cx.createImageData(l.w, l.h);
+  for (let i = 0; i < l.w * l.h; i++) {
+    const v = rgb[i * 2] | (rgb[i * 2 + 1] << 8);
+    img.data[i * 4] = (v >> 11) << 3; img.data[i * 4 + 1] = ((v >> 5) & 63) << 2; img.data[i * 4 + 2] = (v & 31) << 3;
+    img.data[i * 4 + 3] = alpha ? alpha[i] : 255;
+  }
+  cx.putImageData(img, 0, 0);
+  return { canvas: cv, w: l.w, h: l.h };
+}
 
 const timeAgo = (d) => {
   if (!d) return 'never';
@@ -100,26 +181,31 @@ function smallText(ctx, text, x, y, w, maxLines, color) {
 const titleOnWhite = (t) => (['#f88c00', '#00bc00'].includes(t.header) ? '#181c18' : t.header);
 
 // Layout qr_side (160x128): big QR on white at the left, logo / title / message at the right
-function drawQrSide(ctx, c, t, logo) {
+function drawQrSide(ctx, c, t, logos) {
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); // white screen = quiet zone
   const n = qrModules(c.qr), qrW = n * Math.max(2, Math.min(Math.floor((H - 4) / n), Math.floor((W - 12 - 56) / n)));
   drawQrPlaceholder(ctx, c.qr, 4, (H - qrW) / 2, qrW, 0);
   const colX = 4 + qrW + 5, colW = W - colX - 3;
   let y = 6;
-  if (c.show_logo && logo && colW >= 40) { ctx.drawImage(logo, 120, 112, 800, 800, colX + (colW - 40) / 2, y, 40, 40); y += 46; }
+  if (c.show_logo && colW >= 24) {
+    const [, lh] = fitLogo(logos, colW, 48);
+    if (drawBrandLogo(ctx, logos, colX, y, colW, lh)) y += lh + 6;
+  }
   ctx.fillStyle = t.header; ctx.fillRect(colX, y, colW, 2); y += 6;
   y = smallText(ctx, c.title, colX, y, colW, 3, titleOnWhite(t));
   if (c.title) y += 4;
-  const footerLines = c.footer ? 2 : 0;
-  y = smallText(ctx, c.message, colX, y, colW, Math.floor((H - 4 - footerLines * 10 - y) / 10), '#181c18');
-  smallText(ctx, c.footer, colX, H - 3 - footerLines * 10, colW, footerLines, '#686868');
+  const wLines = widgetLinesFor(c, colW), footerLines = c.footer ? 2 : 0, bottomY = H - 3 - wLines * 10;
+  y = smallText(ctx, c.message, colX, y, colW, Math.floor((bottomY - footerLines * 10 - y) / 10), '#181c18');
+  smallText(ctx, c.footer, colX, bottomY - footerLines * 10, colW, footerLines, '#686868');
+  drawWidgets(ctx, c, colX, bottomY, colW, wLines, titleOnWhite(t));
 }
 
 // Layout qr_portrait (128x160): title bar, big QR on white, message / footer below
 function drawQrPortrait(ctx, c, t) {
   const PW = 128, PH = 160, need = (qrModules(c.qr) + 2) * 2;
   let header = c.title ? 22 : 0;
-  let textLines = (c.message ? 2 : 0) + (c.footer ? 1 : 0);
+  const wLines = widgetLinesFor(c, PW - 4) ? 1 : 0;
+  let textLines = (c.message ? 2 : 0) + wLines + (c.footer ? 1 : 0);
   while (textLines > 0 && header + need + textLines * 10 + 6 > PH) textLines--;
   if (header + need > PH) header = 0;
   const textH = textLines ? textLines * 10 + 6 : 0, qrH = PH - header - textH;
@@ -134,13 +220,17 @@ function drawQrPortrait(ctx, c, t) {
   const size = Math.min(PW, qrH);
   drawQrPlaceholder(ctx, c.qr, (PW - size) / 2, header + (qrH - size) / 2, size, 1);
   if (textLines) {
-    const footerLines = c.footer && textLines > (c.message ? 2 : 0) ? 1 : 0;
-    const y = smallText(ctx, c.message, 2, header + qrH + 3, PW - 4, textLines - footerLines, t.text);
+    let left = textLines;
+    const msgLines = Math.min(left, c.message ? 2 : 0); left -= msgLines;
+    const wl = Math.min(left, wLines); left -= wl;
+    const footerLines = Math.min(left, c.footer ? 1 : 0);
+    let y = smallText(ctx, c.message, 2, header + qrH + 3, PW - 4, msgLines, t.text);
+    if (wl) { drawWidgets(ctx, c, 2, y, PW - 4, 1, t.text); y += 10; }
     smallText(ctx, c.footer, 2, y, PW - 4, footerLines, t.muted);
   }
 }
 
-function StandPreview({ content, logo }) {
+function StandPreview({ content, logos }) {
   const ref = useRef(null);
   useEffect(() => {
     const ctx = ref.current?.getContext('2d');
@@ -152,7 +242,7 @@ function StandPreview({ content, logo }) {
     ctx.textBaseline = 'alphabetic';
     const c = { ...content, title: clean(content.title), message: clean(content.message), footer: clean(content.footer) };
     if (content.qr && content.layout === 'qr_portrait') return drawQrPortrait(ctx, c, t);
-    if (content.qr && (content.layout === 'qr_side' || content.qr.length > QR_INLINE_MAX)) return drawQrSide(ctx, c, t, logo);
+    if (content.qr && (content.layout === 'qr_side' || content.qr.length > QR_INLINE_MAX)) return drawQrSide(ctx, c, t, logos);
     ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W, H);
     ctx.textBaseline = 'alphabetic';
     let top = 0, bottom = H;
@@ -164,12 +254,18 @@ function StandPreview({ content, logo }) {
       ctx.fillText(s, (W - ctx.measureText(s).width) / 2, 17);
       top = 24;
     }
-    if (footer) {
+    const wl = (content.widgets || []).length > 0;
+    if (footer || wl) {
       bottom = H - 13;
       ctx.fillStyle = t.muted; ctx.fillRect(6, bottom, W - 12, 1);
-      ctx.font = MSG_FONTS[2][0];
-      const s = footer.slice(0, Math.floor(W / 6));
-      ctx.fillText(s, (W - s.length * 6) / 2, bottom + 10);
+      const both = (content.widgets || []).length === 2, ww = wl ? (both ? 17 : content.widgets[0] === 'date' ? 10 : 5) * 6 : 0;
+      if (footer) {
+        ctx.font = MSG_FONTS[2][0]; ctx.fillStyle = t.muted;
+        const s = footer.slice(0, Math.floor((W - 12 - (ww ? ww + 6 : 0)) / 6));
+        ctx.fillText(s, ww ? 6 : (W - s.length * 6) / 2, bottom + 10);
+      }
+      if (wl && footer) drawWidgets(ctx, content, W - 6 - ww, bottom + 2, ww, 1, t.muted, false);
+      else if (wl) drawWidgets(ctx, content, 6, bottom + 2, W - 12, 1, t.muted);
     }
     const bodyY = top + 3, bodyH = bottom - bodyY - 3;
     let textX = 6, textW = W - 12;
@@ -177,9 +273,10 @@ function StandPreview({ content, logo }) {
       const size = Math.min(bodyH, 84), qx = W - size - 4;
       drawQrPlaceholder(ctx, content.qr, qx, bodyY + (bodyH - size) / 2, size);
       textW = qx - textX - 4;
-    } else if (content.show_logo && logo) {
-      ctx.drawImage(logo, 120, 112, 800, 800, 6, bodyY + (bodyH - 40) / 2, 40, 40);
-      textX = 52; textW = W - textX - 6;
+    } else if (content.show_logo) {
+      const [lw] = fitLogo(logos, 48, bodyH);
+      drawBrandLogo(ctx, logos, 6, bodyY, lw, bodyH);
+      textX = 6 + lw + 6; textW = W - textX - 6;
     }
     if (message) {
       for (const [font, lh, asc] of MSG_FONTS) {
@@ -195,7 +292,7 @@ function StandPreview({ content, logo }) {
         break;
       }
     }
-  }, [content, logo]);
+  }, [content, logos]);
   const portrait = content.qr && content.layout === 'qr_portrait';
   const cw = portrait ? 128 : W, ch = portrait ? 160 : H;
   return (
@@ -220,6 +317,8 @@ export default function DynamicStands() {
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState(null);
   const [logo, setLogo] = useState(null);
+  const [bizLogo, setBizLogo] = useState(null);
+  const [logoBusy, setLogoBusy] = useState(false);
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -250,6 +349,49 @@ export default function DynamicStands() {
 
   const current = stands.find((s) => s.device_id === selected);
 
+  // Business logo of the selected stand, for the preview
+  useEffect(() => {
+    let alive = true;
+    setBizLogo(null);
+    if (!current?.logo?.id) return undefined;
+    fetch(`${API}/${encodeURIComponent(current.device_id)}/logo`, { headers: authHeaders() })
+      .then((x) => x.json())
+      .then((r) => { if (alive && r.logo) setBizLogo(standLogoToCanvas(r.logo)); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [current?.device_id, current?.logo?.id]);
+
+  const uploadLogo = async (file) => {
+    if (!file) return;
+    setLogoBusy(true);
+    setMsg(null);
+    try {
+      const body = await imageToStandLogo(file);
+      const res = await fetch(`${API}/${encodeURIComponent(current.device_id)}/logo`, {
+        method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body),
+      });
+      const r = await res.json().catch(() => ({}));
+      setMsg({ ok: res.ok, text: r.message || (res.ok ? 'Logo saved' : `Failed (HTTP ${res.status})`) });
+      if (r.stand) setStands((list) => list.map((s) => (s.device_id === r.stand.device_id ? r.stand : s)));
+    } catch {
+      setMsg({ ok: false, text: 'Could not read that image' });
+    } finally {
+      setLogoBusy(false);
+    }
+  };
+
+  const removeLogo = async () => {
+    setLogoBusy(true);
+    try {
+      const res = await fetch(`${API}/${encodeURIComponent(current.device_id)}/logo`, { method: 'DELETE', headers: authHeaders() });
+      const r = await res.json().catch(() => ({}));
+      setMsg({ ok: res.ok, text: r.message || (res.ok ? 'Logo removed' : `Failed (HTTP ${res.status})`) });
+      if (r.stand) setStands((list) => list.map((s) => (s.device_id === r.stand.device_id ? r.stand : s)));
+    } finally {
+      setLogoBusy(false);
+    }
+  };
+
   // Load the stand's saved content into the editor when another stand is picked
   useEffect(() => {
     setDraft(current ? { ...current.content } : null);
@@ -258,7 +400,11 @@ export default function DynamicStands() {
   }, [selected, current?.device_id]);
 
   const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }));
-  const dirty = current && draft && JSON.stringify(current.content) !== JSON.stringify(draft);
+  // logo_id comes from the uploaded logo, not from the editor
+  const strip = (c) => { const { logo_id: _l, ...rest } = c || {}; return rest; };
+  const dirty = current && draft && JSON.stringify(strip(current.content)) !== JSON.stringify(strip(draft));
+  const toggleWidget = (w, on) => set('widgets', ['clock', 'date'].filter((x) => (x === w ? on : (draft.widgets || []).includes(x))));
+  const logoHidden = !!draft?.qr && (draft.layout || 'standard') === 'standard' && draft.qr.length <= QR_INLINE_MAX;
 
   const publish = async () => {
     setSaving(true);
@@ -267,7 +413,7 @@ export default function DynamicStands() {
       const res = await fetch(`${API}/${encodeURIComponent(current.device_id)}`, {
         method: 'PUT',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ content: draft }),
+        body: JSON.stringify({ content: strip(draft) }),
       });
       const body = await res.json().catch(() => ({}));
       setMsg({ ok: res.ok, text: body.message || (res.ok ? 'Published' : `Failed (HTTP ${res.status})`) });
@@ -378,10 +524,36 @@ export default function DynamicStands() {
                       Over {QR_INLINE_MAX} characters: the standard layout switches to the big QR + side panel. Needs stand firmware 1.2.0+.
                     </span>
                   )}
-                  <label className="text-sm flex items-center gap-2" style={{ opacity: draft.qr ? 0.5 : 1 }}>
-                    <input type="checkbox" checked={!!draft.show_logo} disabled={!!draft.qr} onChange={(e) => set('show_logo', e.target.checked)} />
-                    Show Flap logo {draft.qr ? '(hidden while a QR code is shown)' : ''}
-                  </label>
+                  <div className="flex flex-col gap-2">
+                    <label className="text-sm flex items-center gap-2" style={{ opacity: logoHidden ? 0.5 : 1 }}>
+                      <input type="checkbox" checked={!!draft.show_logo} disabled={logoHidden} onChange={(e) => set('show_logo', e.target.checked)} />
+                      Show logo {logoHidden ? '(no room next to a small QR code)' : ''}
+                    </label>
+                    <div className="flex items-center gap-2" style={{ flexWrap: 'wrap' }}>
+                      <span className="text-xs text-muted">{current.logo ? `Business logo ${current.logo.w}x${current.logo.h}` : 'Flap logo (no business logo)'}</span>
+                      <label className="btn btn-secondary" style={{ cursor: logoBusy ? 'wait' : 'pointer', padding: '4px 10px' }}>
+                        <ImagePlus size={14} /> {current.logo ? 'Change logo' : 'Upload logo'}
+                        <input type="file" accept="image/*" hidden disabled={logoBusy} onChange={(e) => { uploadLogo(e.target.files?.[0]); e.target.value = ''; }} />
+                      </label>
+                      {current.logo && (
+                        <button className="btn btn-secondary" style={{ padding: '4px 10px' }} disabled={logoBusy} onClick={removeLogo}>
+                          <Trash2 size={14} /> Remove
+                        </button>
+                      )}
+                    </div>
+                    <span className="text-xs text-muted">Resized to fit {LOGO_MAX}x{LOGO_MAX} px (transparent PNG works best). Saved and sent to the stand right away. Needs stand firmware 1.3.0+.</span>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-sm text-muted">Live widgets (Nepal time, updated by the stand every minute)</label>
+                    <div className="flex items-center gap-4">
+                      {['clock', 'date'].map((w) => (
+                        <label key={w} className="text-sm flex items-center gap-2">
+                          <input type="checkbox" checked={(draft.widgets || []).includes(w)} onChange={(e) => toggleWidget(w, e.target.checked)} />
+                          {w === 'clock' ? 'Clock' : 'Date'}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
                   <div className="flex flex-col gap-1">
                     <label className="text-sm text-muted">Brightness: {draft.brightness}%</label>
                     <input type="range" min={10} max={100} step={5} value={draft.brightness} onChange={(e) => set('brightness', Number(e.target.value))} />
@@ -389,7 +561,7 @@ export default function DynamicStands() {
                 </div>
 
                 <div className="flex flex-col gap-2 items-center" style={{ flex: '0 0 auto' }}>
-                  <StandPreview content={draft} logo={logo} />
+                  <StandPreview content={draft} logos={{ flap: logo, biz: bizLogo }} />
                   <span className="text-xs text-muted">Preview{draft.qr ? ' · the real QR code is drawn by the stand' : ''}</span>
                 </div>
               </div>

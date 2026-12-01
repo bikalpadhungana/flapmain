@@ -124,6 +124,15 @@ const DeviceSchema = new mongoose.Schema(
       updated_at: { type: Date, default: null },
       updated_by: { type: String, default: '' },
       last_poll: { type: Date, default: null },
+      // Business logo (stand firmware 1.3.0+): RGB565 little-endian + optional 8-bit alpha
+      logo: {
+        id: { type: String, default: '' },          // short hash; the stand re-downloads when it changes
+        w: { type: Number, default: 0 },
+        h: { type: Number, default: 0 },
+        rgb: { type: Buffer, default: null },
+        alpha: { type: Buffer, default: null },
+        updated_at: { type: Date, default: null },
+      },
     },
     // Over-the-air update requested from the dashboard
     ota: {
