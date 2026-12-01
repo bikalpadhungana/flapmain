@@ -5,6 +5,11 @@
  * Same behaviour as flap_cardreader (1.3" OLED): cards and "phone as Flap card" taps are
  * sent to the FlapMain server, the result is shown on the screen, OTA from the dashboard.
  *
+ * Business screen (firmware 1.3.0+, set in the FlapMain dashboard or Flap): theme, idle title
+ * and line, business logo, clock / date, welcome / denied wording, cardholder photo. The reader
+ * checks for changes every READER_POLL_MS while idle and keeps the last screen and logo in
+ * flash (LittleFS; Tools > Flash Size must include a filesystem, e.g. "4MB (FS:2MB ...)").
+ *
  * Setup: copy config.h.example to config.h in this folder and fill it in.
  * Libraries: MFRC522, ArduinoJson, Adafruit GFX Library, Adafruit ST7735 and ST7789 Library
  *
@@ -42,7 +47,10 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <Ticker.h>
-#include "flap_logo.h" // Flap logo bitmaps (RGB565, in flash)
+#include <LittleFS.h>
+#include <time.h>
+#include "flap_logo.h"   // Flap logo bitmaps for the boot splash (RGB565, in flash)
+#include "reader_logo.h" // Flap logo 56x56 with alpha, blended onto any theme
 #include "flap_icon.h" // white wing + flapping frames (gen_flap_icon.py)
 
 // ===================== CONFIGURATION =====================
@@ -70,7 +78,7 @@
 // ---- Firmware version & OTA updates from the dashboard (Firmware page) ----
 // Bump FLAP_FW_VERSION for every build you upload, or the device sees no update.
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.2.0"
+#define FLAP_FW_VERSION "1.3.0"
 #endif
 #define FLAP_OTA_BOARD "flap_cardreader_tft"
 #include "flap_ota.h"
@@ -138,6 +146,16 @@ const unsigned long COOLDOWN_MS = 3000;
 unsigned long lastSendTime = 0;
 String lastUid = "";
 
+#ifndef READER_POLL_MS
+#define READER_POLL_MS 30000UL     // check for a new business screen while idle
+#endif
+#ifndef READER_TZ
+#define READER_TZ "<+0545>-5:45" // Nepal (UTC+5:45) for the clock / date
+#endif
+
+// Theme colours (same as the dynamic stand). Declared before the first function.
+struct Theme { uint16_t bg, text, muted, header, headerText; };
+
 // Phone-as-Flap-card types. They must be declared before the first function: the
 // Arduino IDE puts its generated function prototypes there.
 enum PhoneResult { PHONE_OK, PHONE_NOT_FLAP, PHONE_COMM_ERROR };
@@ -163,6 +181,23 @@ struct PhoneTap {
 
 const int HEADER_H = 26;
 
+// ---- Business screen (from GET /v1/readers/poll) ----
+Theme theme = { 0x0841, 0xFFFF, 0x9CF3, 0x2A99, 0xFFFF }; // "dark", the look before 1.3.0
+String scrTitle = "FLAP Reader", scrLine = "Tap your card or phone";
+String scrWelcome = "Welcome!", scrDenied = "Not verified";
+bool scrShowLogo = true, scrShowPhoto = true, wClock = false, wDate = false;
+long screenVersion = 0;            // 0 = nothing from the server yet
+unsigned long lastScreenPoll = 0;
+bool screenPolled = false, fsOk = false, idleShown = false;
+
+// Business logo (max 48x48, RGB565 + optional alpha), cached in LittleFS
+const int BIZ_LOGO_MAX = 48;
+uint16_t bizLogoPx[BIZ_LOGO_MAX * BIZ_LOGO_MAX];
+uint8_t bizLogoA[BIZ_LOGO_MAX * BIZ_LOGO_MAX];
+int bizLogoW = 0, bizLogoH = 0;
+bool bizLogoHasAlpha = false;
+String bizLogoId = "";
+
 // ===================== DISPLAY HELPERS =====================
 int W() { return tft.width(); }
 int H() { return tft.height(); }
@@ -183,15 +218,43 @@ void drawHeader(const String& title, uint16_t bg) {
   centerText(title, 6, 2, C_TEXT, bg);
 }
 
-// Footer: Wi-Fi state and IP
+// Keep in sync with themeFor() in flap_dynamic_stand and THEMES in the dashboard
+Theme themeFor(const String& name) {
+  if (name == "light") return { 0xFFFF, 0x18E3, 0x6B4D, 0x2A99, 0xFFFF };
+  if (name == "brand") return { 0x23B6, 0xFFFF, 0xC67F, 0x1A71, 0xFFFF };
+  if (name == "warm")  return { 0x2104, 0xFFFF, 0xC618, 0xFC60, 0x0000 };
+  if (name == "green") return { 0x0841, 0xFFFF, 0x9CF3, 0x05E0, 0xFFFF };
+  return { 0x0841, 0xFFFF, 0x9CF3, 0x2A99, 0xFFFF };   // "dark"
+}
+
+bool timeSynced() { return time(nullptr) > 1600000000; }
+
+// Footer: Wi-Fi dot + clock / date (when chosen) or the IP address
 void drawFooter() {
-  tft.fillRect(0, H() - 14, W(), 14, C_PANEL);
+  tft.fillRect(0, H() - 14, W(), 14, theme.header);
   bool up = WiFi.status() == WL_CONNECTED;
   tft.fillCircle(7, H() - 7, 3, up ? C_OK : C_BAD);
   tft.setTextSize(1);
-  tft.setTextColor(C_MUTED, C_PANEL);
-  tft.setCursor(14, H() - 10);
-  tft.print(up ? WiFi.localIP().toString() : String("Wi-Fi offline"));
+  tft.setTextColor(theme.headerText, theme.header);
+  String text;
+  if (wClock || wDate) {
+    static const char* DAYS[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char* MONTHS[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    char clock[8] = "--:--", date[16] = "";
+    if (timeSynced()) {
+      time_t now = time(nullptr);
+      struct tm t;
+      localtime_r(&now, &t);
+      snprintf(clock, sizeof(clock), "%02d:%02d", t.tm_hour, t.tm_min);
+      snprintf(date, sizeof(date), "%s %d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
+    }
+    text = String(wClock ? clock : "") + (wClock && wDate && date[0] ? "  " : "") + (wDate ? date : "");
+    tft.setCursor((W() - (int)text.length() * 6) / 2, H() - 10);
+  } else {
+    text = up ? WiFi.localIP().toString() : String("Wi-Fi offline");
+    tft.setCursor(14, H() - 10);
+  }
+  tft.print(text);
 }
 
 // Send pixels to the TFT (after setAddrWindow). With the TFT on its own pins this bit-bangs
@@ -230,6 +293,60 @@ void drawLogo(const uint16_t* img, int w, int h, int x, int y) {
   tft.endWrite();
 }
 
+uint16_t blend565a(uint16_t bg, uint16_t fg, uint8_t a /*0..255*/) {
+  int r = ((bg >> 11) * (255 - a) + (fg >> 11) * a) / 255;
+  int g = (((bg >> 5) & 63) * (255 - a) + ((fg >> 5) & 63) * a) / 255;
+  int b = ((bg & 31) * (255 - a) + (fg & 31) * a) / 255;
+  return (r << 11) | (g << 5) | b;
+}
+
+// Size the logo is drawn at in a box: never enlarged, keeps its shape
+void brandLogoSize(int boxW, int boxH, int& w, int& h) {
+  bool biz = bizLogoId.length() > 0;
+  w = biz ? bizLogoW : READER_LOGO_W; h = biz ? bizLogoH : READER_LOGO_H;
+  if (w > boxW) { h = h * boxW / w; w = boxW; }
+  if (h > boxH) { w = w * boxH / h; h = boxH; }
+}
+
+// Business logo if one was uploaded, otherwise the Flap logo, blended onto bg and centred in
+// the box (scaled down by nearest pixel when needed). Returns the drawn height.
+int drawBrandLogo(int x, int y, int boxW, int boxH, uint16_t bg) {
+  bool biz = bizLogoId.length() > 0;
+  int lw = biz ? bizLogoW : READER_LOGO_W, lh = biz ? bizLogoH : READER_LOGO_H;
+  int w, h;
+  brandLogoSize(boxW, boxH, w, h);
+  if (w < 4 || h < 4) return 0;
+  uint16_t row[READER_LOGO_W];
+  tft.startWrite();
+  tft.setAddrWindow(x + (boxW - w) / 2, y + (boxH - h) / 2, w, h);
+  for (int r = 0; r < h; r++) {
+    int sr = r * lh / h;
+    for (int c = 0; c < w; c++) {
+      int i = sr * lw + c * lw / w;
+      if (biz) {
+        row[c] = bizLogoHasAlpha ? blend565a(bg, bizLogoPx[i], bizLogoA[i]) : bizLogoPx[i];
+      } else {
+        uint8_t b = pgm_read_byte(&READER_LOGO_A[i >> 1]);
+        uint8_t a4 = (i & 1) ? (b & 0x0F) : (b >> 4);
+        row[c] = blend565a(bg, pgm_read_word(&READER_LOGO[i]), a4 * 17);
+      }
+    }
+    tftPush(row, w);
+  }
+  tft.endWrite();
+  return h;
+}
+
+// Print s centred in [x, x+w) at y (built-in font), cut to fit
+void centerTextIn(String s, int x, int w, int y, uint8_t size, uint16_t color, uint16_t bg) {
+  int maxChars = w / (6 * size);
+  if ((int)s.length() > maxChars) s = s.substring(0, maxChars);
+  tft.setTextSize(size);
+  tft.setTextColor(color, bg);
+  tft.setCursor(x + max(0, (w - (int)s.length() * 6 * size + size) / 2), y);
+  tft.print(s);
+}
+
 // Boot splash: big logo, name and firmware version
 void showSplash() {
   tft.fillScreen(C_BG);
@@ -238,12 +355,31 @@ void showSplash() {
   centerText("v" FLAP_FW_VERSION, 117, 1, C_MUTED, C_BG);
 }
 
-// Ready / idle screen
+// Ready / idle screen: the business's theme, logo, title, line and clock / date
 void showReadyScreen() {
-  tft.fillScreen(C_BG);
-  drawLogo(LOGO_SMALL, LOGO_SMALL_W, LOGO_SMALL_H, (W() - LOGO_SMALL_W) / 2, 4);
-  centerText("FLAP Reader", 64, 2, C_TEXT, C_BG);
-  centerText("Tap your card or phone", 90, 1, C_ACCENT, C_BG);
+  idleShown = true;
+  tft.fillScreen(theme.bg);
+  int y = 6;
+  if (scrShowLogo) {
+    int lw, lh;
+    brandLogoSize(56, 56, lw, lh);
+    drawBrandLogo((W() - 56) / 2, 4, 56, 56, theme.bg);
+    y = 4 + 56 + 4;
+  } else {
+    y = 28;
+  }
+  uint8_t ts = scrTitle.length() <= 13 ? 2 : 1;
+  if (scrTitle.length()) { centerText(scrTitle, y, ts, theme.text, theme.bg); y += ts == 2 ? 22 : 14; }
+  // the line wraps onto two rows of 26 characters
+  String line = scrLine;
+  if (line.length() > 26) {
+    int cut = line.lastIndexOf(' ', 26);
+    if (cut < 10) cut = 26;
+    centerText(line.substring(0, cut), y, 1, theme.muted, theme.bg);
+    centerText(line.substring(cut + (line[cut] == ' ' ? 1 : 0)), y + 11, 1, theme.muted, theme.bg);
+  } else if (line.length()) {
+    centerText(line, y, 1, theme.muted, theme.bg);
+  }
   drawFooter();
 }
 
@@ -315,6 +451,7 @@ void setFlapText(const char* text) {
 void startFlap(const char* text) {
   if (!flapRunning) {
     for (int t = 0; t < 16; t++) flapPal[t] = blend565(C_BG, FLAP_ICON_COLOR, t);
+    idleShown = false;
     tft.fillScreen(C_BG);
     drawFooter();
     flapFrame = 0;
@@ -330,26 +467,41 @@ void stopFlap() {
   flapRunning = false;
 }
 
-// Result screen: coloured header by status, three info lines from the server
-void showResult(const String& status, const String& line1, const String& line2, const String& line3, uint16_t* barColor = nullptr) {
-  uint16_t color; const char* title;
-  if (status == "ok" || status == "success")          { color = C_OK;     title = "Welcome!"; }
+// Result screen: coloured header by status (business wording for welcome / denied, optional
+// logo), three info lines from the server; with photoSlot the cardholder photo goes left.
+const int PHOTO_X = 6, PHOTO_Y = 42, PHOTO_BOX = 64;
+void showResult(const String& status, const String& line1, const String& line2, const String& line3,
+                uint16_t* barColor = nullptr, bool photoSlot = false) {
+  idleShown = false;
+  uint16_t color; String title;
+  if (status == "ok" || status == "success")          { color = C_OK;     title = scrWelcome; }
   else if (status == "unknown")                       { color = C_WARN;   title = "Unknown"; }
   else if (status == "lost")                          { color = C_BAD;    title = "CARD LOST"; }
-  else if (status == "denied")                        { color = C_BAD;    title = "Not verified"; }
+  else if (status == "denied")                        { color = C_BAD;    title = scrDenied; }
   else if (status == "defect" || status == "defective") { color = C_DEFECT; title = "DEFECT"; }
   else                                                { color = C_BAD;    title = "Error"; }
   if (barColor) *barColor = color;
 
-  tft.fillScreen(C_BG);
+  tft.fillScreen(theme.bg);
   tft.fillRect(0, 0, W(), 34, color);
-  centerText(title, 10, 2, C_TEXT, color);
+  int tx = 0, tw = W();
+  if (scrShowLogo) { drawBrandLogo(4, 4, 26, 26, color); tx = 32; tw = W() - 34; }
+  centerTextIn(title, tx, tw, (int)title.length() * 12 <= tw ? 10 : 13, (int)title.length() * 12 <= tw ? 2 : 1, C_TEXT, color);
 
+  if (photoSlot) {
+    tft.drawRect(PHOTO_X - 1, PHOTO_Y - 1, PHOTO_BOX + 2, PHOTO_BOX + 2, theme.muted); // photo frame
+    int x = PHOTO_X + PHOTO_BOX + 6, w = W() - x - 2;
+    if (line1.length() && (int)line1.length() * 12 <= w) centerTextIn(line1, x, w, 48, 2, theme.text, theme.bg);
+    else centerTextIn(line1, x, w, 52, 1, theme.text, theme.bg);
+    centerTextIn(line2, x, w, 74, 1, theme.muted, theme.bg);
+    centerTextIn(line3, x, w, 90, 1, theme.muted, theme.bg);
+    return;
+  }
   // Big first line (usually the name) if it fits at size 2, otherwise normal size
-  if (line1.length() && (int)line1.length() <= W() / 12) centerText(line1, 46, 2, C_TEXT, C_BG);
-  else if (line1.length()) centerText(line1, 50, 1, C_TEXT, C_BG);
-  if (line2.length()) centerText(line2, 72, 1, C_MUTED, C_BG);
-  if (line3.length()) centerText(line3, 88, 1, C_MUTED, C_BG);
+  if (line1.length() && (int)line1.length() <= W() / 12) centerText(line1, 46, 2, theme.text, theme.bg);
+  else if (line1.length()) centerText(line1, 50, 1, theme.text, theme.bg);
+  if (line2.length()) centerText(line2, 72, 1, theme.muted, theme.bg);
+  if (line3.length()) centerText(line3, 88, 1, theme.muted, theme.bg);
 }
 
 // Keep the result on screen for ms, with a bar along the bottom that runs out
@@ -360,7 +512,7 @@ void holdWithBar(unsigned long ms, uint16_t color) {
   int drawn = W();
   while (millis() - start < ms) {
     int left = W() - (int)((millis() - start) * W() / ms);
-    if (left < drawn) { tft.fillRect(left, y, drawn - left, 6, C_PANEL); drawn = left; }
+    if (left < drawn) { tft.fillRect(left, y, drawn - left, 6, theme.bg == C_PANEL ? C_BG : C_PANEL); drawn = left; }
     delay(20);
   }
 }
@@ -413,6 +565,194 @@ String httpPost(const char* url, const String& payload) {
 
   http.end();
   return body;
+}
+
+// ===================== BUSINESS SCREEN, LOGO, PHOTO =====================
+String readerUrl(const String& path) {
+  String b = FLAPMAIN_SERVER;
+  while (b.endsWith("/")) b.remove(b.length() - 1);
+  return b + path + (path.indexOf('?') < 0 ? "?" : "&") + "device_id=" + String(FLAPMAIN_DEVICE_ID);
+}
+
+// GET with the device key on a client that stays alive while the caller reads the body
+bool beginGet(HTTPClient& http, WiFiClient& plain, WiFiClientSecure& secure, const String& url) {
+  bool ok;
+  // default TLS buffers: smaller ones break when the server sends large TLS records
+  if (url.startsWith("https")) { secure.setInsecure(); ok = http.begin(secure, url); }
+  else ok = http.begin(plain, url);
+  if (!ok) return false;
+  http.addHeader("X-Device-Key", FLAPMAIN_DEVICE_KEY);
+  http.setTimeout(6000);
+  return true;
+}
+
+// Read exactly n bytes from the response body (false on timeout)
+bool readBody(HTTPClient& http, uint8_t* dst, size_t n) {
+  WiFiClient* stream = http.getStreamPtr();
+  size_t got = 0;
+  unsigned long start = millis();
+  while (got < n && millis() - start < 6000) {
+    int a = stream->available();
+    if (a > 0) got += stream->readBytes(dst + got, min((size_t)a, n - got));
+    else delay(2);
+  }
+  return got == n;
+}
+
+// Apply a screen JSON ({ theme, title, line, show_logo, widgets, welcome, denied, show_photo })
+void applyScreen(const String& json) {
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument d;
+#else
+  DynamicJsonDocument d(1024);
+#endif
+  if (deserializeJson(d, json)) return;
+  theme = themeFor(d["theme"] | "dark");
+  scrTitle = d["title"] | "FLAP Reader";
+  scrLine = d["line"] | "";
+  scrWelcome = d["welcome"] | "Welcome!";
+  scrDenied = d["denied"] | "Not verified";
+  scrShowLogo = d["show_logo"] | true;
+  scrShowPhoto = d["show_photo"] | true;
+  wClock = wDate = false;
+  for (JsonVariant w : d["widgets"].as<JsonArray>()) {
+    String name = w.as<String>();
+    if (name == "clock") wClock = true;
+    if (name == "date") wDate = true;
+  }
+}
+
+// Flash cache (LittleFS): /screen.json = content, /screen.ver = version, /logo.bin = logo
+void loadCachedScreen() {
+  if (!fsOk) return;
+  File f = LittleFS.open("/screen.json", "r");
+  if (f) { applyScreen(f.readString()); f.close(); }
+  f = LittleFS.open("/screen.ver", "r");
+  if (f) { screenVersion = f.readString().toInt(); f.close(); }
+  f = LittleFS.open("/logo.bin", "r");
+  if (f) {
+    // header: w, h, alpha, id length, id; then RGB565 and alpha
+    uint8_t hdr[4];
+    if (f.read(hdr, 4) == 4 && hdr[0] <= BIZ_LOGO_MAX && hdr[1] <= BIZ_LOGO_MAX && hdr[3] <= 32) {
+      char id[33] = { 0 };
+      size_t n = (size_t)hdr[0] * hdr[1];
+      if (f.read((uint8_t*)id, hdr[3]) == hdr[3] && f.read((uint8_t*)bizLogoPx, n * 2) == n * 2 &&
+          (!hdr[2] || f.read(bizLogoA, n) == n)) {
+        bizLogoW = hdr[0]; bizLogoH = hdr[1]; bizLogoHasAlpha = hdr[2]; bizLogoId = id;
+      }
+    }
+    f.close();
+  }
+}
+
+void clearLogo() {
+  bizLogoId = "";
+  if (fsOk) LittleFS.remove("/logo.bin");
+}
+
+// Download the business logo into RAM (and flash); keeps the old one on failure
+bool fetchLogo() {
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  HTTPClient http;
+  if (!beginGet(http, plain, secure, readerUrl("/v1/readers/logo"))) return false;
+  const char* keys[] = { "X-Logo-Id", "X-Logo-W", "X-Logo-H", "X-Logo-Alpha" };
+  http.collectHeaders(keys, 4);
+  int code = http.GET();
+  if (code == 404) { http.end(); clearLogo(); return true; }
+  if (code != 200) { Serial.printf("[SCREEN] Logo download failed: HTTP %d\n", code); http.end(); return false; }
+  int w = http.header("X-Logo-W").toInt(), h = http.header("X-Logo-H").toInt();
+  bool alpha = http.header("X-Logo-Alpha") == "1";
+  String id = http.header("X-Logo-Id");
+  size_t n = (size_t)w * h;
+  if (w < 1 || h < 1 || w > BIZ_LOGO_MAX || h > BIZ_LOGO_MAX || id.length() > 32 ||
+      http.getSize() != (int)(n * 2 + (alpha ? n : 0))) {
+    Serial.println("[SCREEN] Logo has an unexpected size");
+    http.end();
+    return false;
+  }
+  bool ok = readBody(http, (uint8_t*)bizLogoPx, n * 2) && (!alpha || readBody(http, bizLogoA, n));
+  http.end();
+  if (!ok) { bizLogoId = ""; Serial.println("[SCREEN] Logo download incomplete"); return false; }
+  bizLogoW = w; bizLogoH = h; bizLogoHasAlpha = alpha; bizLogoId = id;
+  if (fsOk) {
+    File f = LittleFS.open("/logo.bin", "w");
+    if (f) {
+      uint8_t hdr[4] = { (uint8_t)w, (uint8_t)h, (uint8_t)alpha, (uint8_t)id.length() };
+      f.write(hdr, 4);
+      f.write((const uint8_t*)id.c_str(), id.length());
+      f.write((const uint8_t*)bizLogoPx, n * 2);
+      if (alpha) f.write(bizLogoA, n);
+      f.close();
+    }
+  }
+  Serial.printf("[SCREEN] Business logo %s (%dx%d)\n", id.c_str(), w, h);
+  return true;
+}
+
+// Ask the server for a new business screen (only while idle). Returns true if it changed.
+bool pollScreen() {
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  HTTPClient http;
+  if (!beginGet(http, plain, secure, readerUrl("/v1/readers/poll") + "&v=" + String(screenVersion))) return false;
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : "";
+  http.end();
+  if (code != 200) {
+    static bool warned = false;
+    if (!warned) { warned = true; Serial.printf("[SCREEN] Screen check failed: HTTP %d (server older than 1.3.0, or reader not active)\n", code); }
+    return false;
+  }
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument d;
+#else
+  DynamicJsonDocument d(1536);
+#endif
+  if (deserializeJson(d, body) || !(d["changed"] | false)) return false;
+  String logoId = d["content"]["logo_id"] | "";
+  if (logoId != bizLogoId) {
+    if (!logoId.length()) clearLogo();
+    else if (!fetchLogo()) return false; // try again next time
+  }
+  String content;
+  serializeJson(d["content"], content);
+  screenVersion = d["version"] | 0L;
+  applyScreen(content);
+  if (fsOk) {
+    File f = LittleFS.open("/screen.json", "w"); if (f) { f.print(content); f.close(); }
+    f = LittleFS.open("/screen.ver", "w"); if (f) { f.print(screenVersion); f.close(); }
+  }
+  Serial.printf("[SCREEN] New business screen v%ld\n", screenVersion);
+  return true;
+}
+
+// Stream the cardholder photo (64x64 RGB565 LE) straight onto the screen
+bool drawPhoto(const String& id, int x, int y) {
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  HTTPClient http;
+  if (!beginGet(http, plain, secure, readerUrl("/v1/readers/photo") + "&id=" + id)) return false;
+  const char* keys[] = { "X-Photo-W", "X-Photo-H" };
+  http.collectHeaders(keys, 2);
+  int code = http.GET();
+  int w = http.header("X-Photo-W").toInt(), h = http.header("X-Photo-H").toInt();
+  if (code != 200 || w < 1 || h < 1 || w > PHOTO_BOX || h > PHOTO_BOX || http.getSize() != w * h * 2) {
+    if (code != 200) Serial.printf("[PHOTO] HTTP %d\n", code);
+    http.end();
+    return false;
+  }
+  uint16_t row[PHOTO_BOX];
+  bool ok = true;
+  tft.startWrite();
+  tft.setAddrWindow(x + (PHOTO_BOX - w) / 2, y + (PHOTO_BOX - h) / 2, w, h);
+  for (int r = 0; r < h && ok; r++) {
+    ok = readBody(http, (uint8_t*)row, w * 2); // little-endian bytes = ESP8266 uint16 order
+    if (ok) tftPush(row, w);
+  }
+  tft.endWrite();
+  http.end();
+  return ok;
 }
 
 // Register device with server on boot
@@ -509,6 +849,10 @@ void setup() {
   for (uint16_t c : testColors) { tft.fillScreen(c); delay(250); }
   Serial.println("[TFT] init done (screen should have flashed red, green, blue)");
   showSplash();
+  // Business screen + logo from flash (shown on the idle screen even before Wi-Fi is up)
+  fsOk = LittleFS.begin();
+  if (!fsOk) Serial.println("[SCREEN] No filesystem: pick a Flash Size with FS in Tools to keep the business screen across reboots");
+  loadCachedScreen();
   delay(1500);
   tft.fillScreen(C_BG);
   drawHeader("FLAP Reader", C_BRAND);
@@ -534,6 +878,7 @@ void setup() {
     showMsg("Wi-Fi FAILED!", 3000, C_BAD);
   } else {
     Serial.println("\n[WiFi] IP: " + WiFi.localIP().toString());
+    configTime(READER_TZ, "pool.ntp.org", "time.google.com"); // clock / date on the idle screen
     showMsg("Wi-Fi OK!", 800, C_OK);
     if (!pingServer()) {
       showMsg("Server unreachable", 2500, C_BAD);
@@ -712,6 +1057,21 @@ void loop() {
     return;
   }
 
+  // Idle: check for a new business screen now and then, keep the clock up to date
+  if (idleShown) {
+    if (!screenPolled || millis() - lastScreenPoll >= READER_POLL_MS) {
+      screenPolled = true;
+      lastScreenPoll = millis();
+      if (pollScreen()) showReadyScreen();
+    }
+    static int lastMinute = -2;
+    if ((wClock || wDate)) {
+      int minute = -1;
+      if (timeSynced()) { time_t now = time(nullptr); struct tm t; localtime_r(&now, &t); minute = t.tm_min; }
+      if (minute != lastMinute) { lastMinute = minute; drawFooter(); }
+    }
+  }
+
   // Wait for a new card tap
   if (!mfrc522.PICC_IsNewCardPresent() || !mfrc522.PICC_ReadCardSerial()) {
     delay(80);
@@ -807,7 +1167,7 @@ void loop() {
   mfrc522.PCD_StopCrypto1();
 
   // Parse response
-  String status = "error", line1 = "", line2 = "", line3 = "";
+  String status = "error", line1 = "", line2 = "", line3 = "", photoId = "";
 
   if (body.length() == 0) {
     line1 = "No server response";
@@ -823,6 +1183,7 @@ void loop() {
     filter["message"] = true;
     filter["display"] = true;
     filter["user"] = true;
+    filter["photo_id"] = true;
 #if ARDUINOJSON_VERSION_MAJOR >= 7
     JsonDocument resp;
 #else
@@ -837,6 +1198,7 @@ void loop() {
       Serial.println("[JSON ERROR] " + String(err.c_str()) + " | Body: " + body);
     } else {
       status = resp["status"] | "error";
+      photoId = resp["photo_id"] | "";
       printCardUser(uid, resp["user"]);
       if (resp["display"]) {
         line1 = resp["display"]["line1"] | "";
@@ -852,8 +1214,12 @@ void loop() {
   // Show result
   unsigned long displayMs = (status == "defect" || status == "defective" || status == "lost" || status == "denied") ? 6000 : 3500;
   uint16_t barColor;
-  showResult(status, line1, line2, line3, &barColor);
-  holdWithBar(displayMs, barColor);
+  bool photoSlot = scrShowPhoto && photoId.length() > 0;
+  showResult(status, line1, line2, line3, &barColor, photoSlot);
+  unsigned long shownAt = millis();
+  if (photoSlot && !drawPhoto(photoId, PHOTO_X, PHOTO_Y)) Serial.println("[PHOTO] Could not show the cardholder photo");
+  unsigned long spent = millis() - shownAt;
+  holdWithBar(spent + 1500 < displayMs ? displayMs - spent : 1500, barColor);
 
   showReadyScreen();
 }

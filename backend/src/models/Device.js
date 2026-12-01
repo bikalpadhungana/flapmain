@@ -134,6 +134,24 @@ const DeviceSchema = new mongoose.Schema(
         updated_at: { type: Date, default: null },
       },
     },
+    // Colour card readers (device_type "nfc_reader", flap_cardreader_tft 1.3.0+): idle / result
+    // screen set by the business (dashboard / Flap partner key)
+    screen: {
+      content: { type: mongoose.Schema.Types.Mixed, default: null },
+      version: { type: Number, default: 0 },
+      shown_version: { type: Number, default: 0 },
+      updated_at: { type: Date, default: null },
+      updated_by: { type: String, default: '' },
+      last_poll: { type: Date, default: null },
+      logo: {
+        id: { type: String, default: '' },
+        w: { type: Number, default: 0 },
+        h: { type: Number, default: 0 },
+        rgb: { type: Buffer, default: null },
+        alpha: { type: Buffer, default: null },
+        updated_at: { type: Date, default: null },
+      },
+    },
     // Over-the-air update requested from the dashboard
     ota: {
       target: { type: mongoose.Schema.Types.ObjectId, ref: 'Firmware', default: null },

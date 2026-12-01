@@ -241,6 +241,36 @@ The current maximum is also returned as `limits.qr` by `GET /api/v1/stands`. The
 
 `GET /api/v1/devices/:device_id` returns `device_type: "dynamic_stand"` for these devices.
 
+## 5.4 Card Reader Screens and Cardholder Photos (colour readers)
+
+Colour card readers (device type `nfc_reader` running `hardwarecode/flap_cardreader_tft` **1.3.0+**, 1.8" ST7735, 160x128 landscape) show a business-defined idle screen and tap result, and the cardholder's photo. The 1.3" OLED readers ignore all of this.
+
+| Method | Path | Scope | Body |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/readers` | `read:devices` | — |
+| `GET` | `/api/v1/readers/:device_id` | `read:devices` | — |
+| `PUT` | `/api/v1/readers/:device_id` | `write:commands` | `{ "content": { … }, "by": "Ram (Flap Gym)" }` |
+| `PUT` | `/api/v1/readers/:device_id/logo` | `write:commands` | `{ "w", "h", "rgb565", "alpha?", "by?" }` — same format as stand logos (5.3) |
+| `DELETE` | `/api/v1/readers/:device_id/logo` | `write:commands` | — (back to the Flap logo) |
+| `GET` | `/api/v1/readers/:device_id/logo` | `read:devices` | — → `{ logo: { id, w, h, rgb565, alpha } \| null }` |
+
+`content` (every field optional; missing fields get the default; `PUT` replaces the whole screen):
+
+| Field | Type | Default | Limit / notes |
+| :--- | :--- | :--- | :--- |
+| `theme` | string | `dark` | `dark`, `brand`, `light`, `warm`, `green` (same colours as stands) |
+| `title` | string | `FLAP Reader` | ≤ 20; idle screen, large when ≤ 13 characters |
+| `line` | string | `Tap your card or phone` | ≤ 40; idle screen, wraps onto 2 lines |
+| `show_logo` | boolean | `true` | business logo (or Flap logo) on the idle screen and in the result header |
+| `widgets` | string[] | `[]` | `clock`, `date` in the idle screen footer (Nepal time, NTP, updated every minute) |
+| `welcome` | string | `Welcome!` | ≤ 16; result title when access is granted |
+| `denied` | string | `Not verified` | ≤ 16; result title when access is denied |
+| `show_photo` | boolean | `true` | show the cardholder photo on the tap result |
+
+Fonts are English letters, numbers and punctuation only. The response (`reader`) has `version` / `shown_version` (equal = the reader shows the latest screen) and `screen_online` (polled in the last 90 s; colour readers check every ~30 s while idle). `content.logo_id` is read-only.
+
+**Cardholder photo:** when Flap's lookup returns `holder.photo` (JPEG or PNG link), FlapMain downloads it (public URLs only, ≤ 4 MB, 4 s), centre-crops and shrinks it to 64x64 and adds `photo_id` to the `/tap` reply; the reader then downloads the bitmap. A photo that is not ready within 1.5 s is skipped for that tap and ready for the next one. WebP is not supported.
+
 ## 6. Real-Time WebSockets Telemetry (Socket.io)
 
 For dashboards requiring zero-latency telemetry streaming, connect using `socket.io-client`:

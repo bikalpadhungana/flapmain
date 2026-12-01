@@ -22,6 +22,7 @@ const fusionGroupRoutes = require('./routes/fusionGroups');
 const firmwareRoutes = require('./routes/firmware');
 const lockRoutes = require('./routes/locks');
 const standRoutes = require('./routes/stands');
+const readerRoutes = require('./routes/readers');
 
 // Swagger config import
 const swaggerDocument = require('./config/swagger.json');
@@ -119,6 +120,9 @@ app.use('/v1/locks', lockRoutes);
 // Dynamic stands (dashboard-controlled signs; see routes/stands.js)
 app.use('/api/v1/stands', standRoutes);
 app.use('/v1/stands', standRoutes);
+// Colour card reader screens + cardholder photos (see routes/readers.js)
+app.use('/api/v1/readers', readerRoutes);
+app.use('/v1/readers', readerRoutes);
 
 // Tap Device & Tag API Compatibility Routes
 app.use('/api/device', deviceRoutes);

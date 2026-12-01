@@ -21,6 +21,7 @@ const { deviceAuthMode } = require('../config/security');
 const { evaluateAlertRules } = require('../services/alertEngine');
 const { checkOutboundUrl, postJson } = require('../services/outboundUrl');
 const { lookupCardHolder, lookupPhoneHolder, cleanPhoneAuth, accessCheck } = require('../services/flapCardLookup');
+const { photoForTap } = require('../services/readerPhoto');
 const { readingTimeFrom, isDuplicatePacket, mergeHeardBy, heardByStale, recordDiscovery } = require('../services/meshIngest');
 const { parseMeshText, utf8Truncate, radioNodeOf, WALKIE_NAMES } = require('../services/meshText');
 const DiscoveredNode = require('../models/DiscoveredNode');
@@ -1602,8 +1603,16 @@ router.get('/:device_id/export', authenticateUser, async (req, res) => {
       finalResponse.display = readerResult.display;
     }
 
+    // Cardholder photo for colour readers (flap_cardreader_tft 1.3.0+): shrunk to 64x64 and
+    // fetched by the reader from /v1/readers/photo. Waits at most 1.5 s; OLED readers ignore it.
+    let photoId = null;
+    if (lookupHolder && lookupHolder.photo && tapPayload.device_id) {
+      photoId = await photoForTap(lookupHolder.photo, String(tapPayload.device_id)).catch(() => null);
+    }
+
     res.status(200).json({
       status: (readerResult && readerResult.status) || finalResponse.status || 'success',
+      ...(photoId ? { photo_id: photoId } : {}),
       message: finalResponse.message || (mainForwarded ? 'Tap event saved on local system & forwarded' : 'Tap event saved locally and queued for offline sync'),
       // Cardholder info as returned by flap.esainnovation.com, for the reader to print.
       user: cardUserForReader(lookupHolder || finalResponse.holder || finalResponse.data || finalResponse.user),

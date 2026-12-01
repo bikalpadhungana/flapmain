@@ -24,6 +24,7 @@ const crypto = require('crypto');
 const Device = require('../models/Device');
 const DeviceType = require('../models/DeviceType');
 const { authenticateUserOrKeyScope, checkDeviceKey, extractDeviceKey } = require('../middleware/auth');
+const { toBuf } = require('../services/screenLogo');
 
 const router = express.Router();
 
@@ -232,7 +233,7 @@ router.get('/:device_id/logo', authenticateUserOrKeyScope('read:devices'), async
   const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).lean();
   if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
   const l = device.stand?.logo;
-  const buf = (b) => (b ? Buffer.from(b.buffer || b).toString('base64') : null);
+  const buf = (b) => toBuf(b)?.toString('base64') ?? null;
   res.json({ status: 'success', logo: l?.id ? { id: l.id, w: l.w, h: l.h, rgb565: buf(l.rgb), alpha: buf(l.alpha) } : null });
 });
 
