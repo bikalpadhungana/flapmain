@@ -14,7 +14,13 @@ const THEMES = {
   green: { label: 'Green', bg: '#080808', text: '#ffffff', muted: '#989c98', header: '#00bc00', headerText: '#ffffff' },
 };
 const DEFAULT_LIMITS = { title: 24, message: 160, footer: 32, qr: 250 };
-const QR_INLINE_MAX = 100; // longer QR text fills the whole screen (firmware 1.1.0+)
+const QR_INLINE_MAX = 100; // longer QR text in the standard layout switches to "QR + side panel"
+// Keep in sync with renderContent() in hardwarecode/flap_dynamic_stand (firmware 1.2.0+)
+const LAYOUTS = {
+  standard: 'Standard (title, message, small QR)',
+  qr_side: 'Payment: big QR + side panel (landscape)',
+  qr_portrait: 'Payment standee: big QR (portrait, stand upright)',
+};
 const NON_ASCII = /[^\x20-\x7E\n]/;
 
 const timeAgo = (d) => {
@@ -77,6 +83,61 @@ function drawQrPlaceholder(ctx, text, x, y, size, quiet = 2) {
     }
     if (on) ctx.fillRect(ox + (c + quiet) * m, oy + (r + quiet) * m, m, m);
   }
+  return m >= 2 ? total : 0;
+}
+
+const qrModules = (text) => 17 + 4 * (QR_CAP.findIndex((c) => new TextEncoder().encode(text).length <= c) + 1 || 10);
+
+// Small (built-in 6x8) text wrapped into a column, like drawSmallText() in the firmware
+function smallText(ctx, text, x, y, w, maxLines, color) {
+  if (!text || maxLines < 1) return y;
+  ctx.font = MSG_FONTS[2][0];
+  const lines = (wrap(ctx, text, w, 99) || []).slice(0, maxLines);
+  ctx.fillStyle = color;
+  lines.forEach((l, i) => ctx.fillText(l, x + (w - ctx.measureText(l).width) / 2, y + i * 10 + 8));
+  return y + lines.length * 10;
+}
+const titleOnWhite = (t) => (['#f88c00', '#00bc00'].includes(t.header) ? '#181c18' : t.header);
+
+// Layout qr_side (160x128): big QR on white at the left, logo / title / message at the right
+function drawQrSide(ctx, c, t, logo) {
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); // white screen = quiet zone
+  const n = qrModules(c.qr), qrW = n * Math.max(2, Math.min(Math.floor((H - 4) / n), Math.floor((W - 12 - 56) / n)));
+  drawQrPlaceholder(ctx, c.qr, 4, (H - qrW) / 2, qrW, 0);
+  const colX = 4 + qrW + 5, colW = W - colX - 3;
+  let y = 6;
+  if (c.show_logo && logo && colW >= 40) { ctx.drawImage(logo, 120, 112, 800, 800, colX + (colW - 40) / 2, y, 40, 40); y += 46; }
+  ctx.fillStyle = t.header; ctx.fillRect(colX, y, colW, 2); y += 6;
+  y = smallText(ctx, c.title, colX, y, colW, 3, titleOnWhite(t));
+  if (c.title) y += 4;
+  const footerLines = c.footer ? 2 : 0;
+  y = smallText(ctx, c.message, colX, y, colW, Math.floor((H - 4 - footerLines * 10 - y) / 10), '#181c18');
+  smallText(ctx, c.footer, colX, H - 3 - footerLines * 10, colW, footerLines, '#686868');
+}
+
+// Layout qr_portrait (128x160): title bar, big QR on white, message / footer below
+function drawQrPortrait(ctx, c, t) {
+  const PW = 128, PH = 160, need = (qrModules(c.qr) + 2) * 2;
+  let header = c.title ? 22 : 0;
+  let textLines = (c.message ? 2 : 0) + (c.footer ? 1 : 0);
+  while (textLines > 0 && header + need + textLines * 10 + 6 > PH) textLines--;
+  if (header + need > PH) header = 0;
+  const textH = textLines ? textLines * 10 + 6 : 0, qrH = PH - header - textH;
+  ctx.fillStyle = t.bg; ctx.fillRect(0, 0, PW, PH);
+  if (header) {
+    ctx.fillStyle = t.header; ctx.fillRect(0, 0, PW, header);
+    ctx.font = MSG_FONTS[1][0];
+    if (ctx.measureText(c.title).width <= PW - 4) { ctx.fillStyle = t.headerText; ctx.fillText(c.title, (PW - ctx.measureText(c.title).width) / 2, (header + 12) / 2 + 1); }
+    else smallText(ctx, c.title, 2, (header - 8) / 2, PW - 4, 1, t.headerText);
+  }
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, header, PW, qrH);
+  const size = Math.min(PW, qrH);
+  drawQrPlaceholder(ctx, c.qr, (PW - size) / 2, header + (qrH - size) / 2, size, 1);
+  if (textLines) {
+    const footerLines = c.footer && textLines > (c.message ? 2 : 0) ? 1 : 0;
+    const y = smallText(ctx, c.message, 2, header + qrH + 3, PW - 4, textLines - footerLines, t.text);
+    smallText(ctx, c.footer, 2, y, PW - 4, footerLines, t.muted);
+  }
 }
 
 function StandPreview({ content, logo }) {
@@ -88,11 +149,10 @@ function StandPreview({ content, logo }) {
     const clean = (s) => (s || '').replace(/[^\x20-\x7E\n]/g, '?');
     ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    if ((content.qr || '').length > QR_INLINE_MAX) { // long (payment) QR: full screen on white
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
-      drawQrPlaceholder(ctx, content.qr, (W - H) / 2, 0, H, 1);
-      return;
-    }
+    ctx.textBaseline = 'alphabetic';
+    const c = { ...content, title: clean(content.title), message: clean(content.message), footer: clean(content.footer) };
+    if (content.qr && content.layout === 'qr_portrait') return drawQrPortrait(ctx, c, t);
+    if (content.qr && (content.layout === 'qr_side' || content.qr.length > QR_INLINE_MAX)) return drawQrSide(ctx, c, t, logo);
     ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W, H);
     ctx.textBaseline = 'alphabetic';
     let top = 0, bottom = H;
@@ -136,13 +196,15 @@ function StandPreview({ content, logo }) {
       }
     }
   }, [content, logo]);
+  const portrait = content.qr && content.layout === 'qr_portrait';
+  const cw = portrait ? 128 : W, ch = portrait ? 160 : H;
   return (
     <div style={{ display: 'inline-block', padding: 10, background: '#1f2937', borderRadius: 12, boxShadow: '0 4px 14px rgba(0,0,0,0.25)' }}>
       <canvas
         ref={ref}
-        width={W * SCALE}
-        height={H * SCALE}
-        style={{ display: 'block', width: W * SCALE, height: H * SCALE, maxWidth: '100%', borderRadius: 2, filter: `brightness(${0.45 + (content.brightness || 100) * 0.0055})` }}
+        width={cw * SCALE}
+        height={ch * SCALE}
+        style={{ display: 'block', width: cw * SCALE, height: ch * SCALE, maxWidth: '100%', borderRadius: 2, filter: `brightness(${0.45 + (content.brightness || 100) * 0.0055})` }}
       />
     </div>
   );
@@ -295,13 +357,25 @@ export default function DynamicStands() {
                       {Object.entries(THEMES).map(([k, t]) => <option key={k} value={k}>{t.label}</option>)}
                     </select>
                   </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-sm text-muted">Layout</label>
+                    <select className="form-input form-select" value={draft.layout || 'standard'} onChange={(e) => set('layout', e.target.value)}>
+                      {Object.entries(LAYOUTS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                    </select>
+                    {(draft.layout || 'standard') !== 'standard' && !draft.qr && (
+                      <span className="text-xs" style={{ color: '#b45309' }}>Payment layouts need a QR code; without one the standard layout is shown.</span>
+                    )}
+                    {draft.layout === 'qr_portrait' && (
+                      <span className="text-xs text-muted">Mount the stand upright (portrait). Needs stand firmware 1.2.0+.</span>
+                    )}
+                  </div>
                   {field('title', 'Title (top bar, empty = no bar)')}
                   {field('message', 'Message', true)}
                   {field('footer', 'Footer (small line at the bottom)')}
                   {field('qr', 'QR code (link, text or payment QR; empty = no QR)')}
-                  {(draft.qr || '').length > QR_INLINE_MAX && (
+                  {(draft.qr || '').length > QR_INLINE_MAX && (draft.layout || 'standard') === 'standard' && (
                     <span className="text-xs text-muted" style={{ marginTop: -8 }}>
-                      Over {QR_INLINE_MAX} characters: the QR fills the whole screen; title, message and footer are hidden. Needs stand firmware 1.1.0+.
+                      Over {QR_INLINE_MAX} characters: the standard layout switches to the big QR + side panel. Needs stand firmware 1.2.0+.
                     </span>
                   )}
                   <label className="text-sm flex items-center gap-2" style={{ opacity: draft.qr ? 0.5 : 1 }}>

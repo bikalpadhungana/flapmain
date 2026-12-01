@@ -223,10 +223,11 @@ Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic
 | Field | Type | Limit / values |
 | :--- | :--- | :--- |
 | `theme` | string | `brand` (Flap blue), `dark`, `light`, `warm`, `green` |
+| `layout` | string | `standard` (title bar, message, footer, small QR), `qr_side` (landscape: big QR on white at the left, logo / title / message in a column on the right), `qr_portrait` (stand mounted upright like a payment standee: title bar, big QR, message below). Payment layouts need `qr`; without it `standard` is shown. Stand firmware 1.2.0+. |
 | `title` | string | ≤ 24 chars; empty = no title bar |
 | `message` | string | ≤ 160 chars; `\n` for a new line; auto-sized to fit |
 | `footer` | string | ≤ 32 chars |
-| `qr` | string | ≤ 250 chars (link, text or payment QR such as Fonepay / NepalPay EMVCo); empty = no QR code. Up to 100: shown next to the message. Over 100: the QR fills the whole screen on white, and title / message / footer are hidden (stand firmware 1.1.0+). |
+| `qr` | string | ≤ 250 chars (link, text, or bank / Fonepay / NepalPay EMVCo payment QR); empty = no QR code. In `standard`, up to 100 sits next to the message and a longer one switches to `qr_side`. QR modules are never smaller than 2 px. |
 | `show_logo` | boolean | Flap logo next to the message (not shown with a QR code) |
 | `brightness` | number | 10–100 (%) |
 

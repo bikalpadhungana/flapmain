@@ -13,8 +13,12 @@
  * Libraries: Adafruit GFX Library, Adafruit ST7735 and ST7789 Library, ArduinoJson
  * (QR codes: qrcodegen.c/.h in this folder, Project Nayuki, MIT licence)
  *
- * QR codes: up to 100 characters sit next to the message; longer ones (payment QRs such as
- * Fonepay / NepalPay, up to 250) fill the screen on white, without title or message.
+ * Layouts (chosen on the dashboard):
+ *  - standard:    title bar, message, footer; a QR of up to 100 characters sits next to the
+ *                 message (a longer one switches to qr_side)
+ *  - qr_side:     landscape, big QR on white at the left, logo / title / message at the right
+ *  - qr_portrait: stand mounted upright (payment standee): title bar, big QR, message below
+ * QR codes up to 250 characters (bank / Fonepay / NepalPay payment QRs), never under 2 px per module.
  *
  * WIRING (ESP32 DevKit, hardware SPI):
  *   1.8" TFT (ST7735)
@@ -56,7 +60,7 @@
 #endif
 
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.1.0"
+#define FLAP_FW_VERSION "1.2.0"
 #endif
 #define FLAP_OTA_BOARD "flap_dynamic_stand"
 #include "flap_ota.h"
@@ -79,6 +83,9 @@
 #endif
 #ifndef TFT_ROTATION
 #define TFT_ROTATION 1 // landscape 160x128; 3 = upside down
+#endif
+#ifndef TFT_ROTATION_PORTRAIT
+#define TFT_ROTATION_PORTRAIT 0 // "qr_portrait" layout, 128x160; 2 = the other way up
 #endif
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST); // hardware SPI: SCK 18, MOSI 23
@@ -235,43 +242,148 @@ void drawMessage(const String& msg, int x, int y, int w, int h, uint16_t color) 
   tft.setTextSize(1);
 }
 
-// QR code, dark on white, in a size x size box with a `quiet`-module white border. Returns
-// false if the text needs a bigger version than maxVersion or gets less than 2 px per module.
-// Version 5 (37 modules) fits the 84 px box next to the message (up to 106 characters, low
-// error correction); version 10 (57 modules, up to 271 characters) fits the full 128 px screen.
-bool drawQr(const String& text, int x, int y, int size, int maxVersion, int quiet) {
-  static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
-  static uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
-  if (!qrcodegen_encodeText(text.c_str(), tmp, qr, qrcodegen_Ecc_LOW, 1, maxVersion, qrcodegen_Mask_AUTO, true)) return false;
-  int n = qrcodegen_getSize(qr);
+// ---- QR codes ----
+// Encoded once into a static buffer, then drawn. Low error correction; version 5 (37 modules,
+// up to 106 characters) fits the 84 px box next to the message, version 10 (57 modules, up to
+// 271 characters) the payment layouts. Modules are never smaller than 2 px.
+static uint8_t qrBuf[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+static uint8_t qrTmp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+
+// Returns the QR size in modules, 0 if it needs more than maxVersion
+int encodeQr(const String& text, int maxVersion) {
+  if (!qrcodegen_encodeText(text.c_str(), qrTmp, qrBuf, qrcodegen_Ecc_LOW, 1, maxVersion, qrcodegen_Mask_AUTO, true)) return 0;
+  return qrcodegen_getSize(qrBuf);
+}
+
+// Draw the encoded QR centred in a size x size box with a `quiet`-module white border.
+// Returns the drawn width in px, 0 if the box gives less than 2 px per module.
+int drawEncodedQr(int x, int y, int size, int quiet) {
+  int n = qrcodegen_getSize(qrBuf);
   int m = size / (n + 2 * quiet);
-  if (m < 2) return false;
+  if (m < 2) return 0;
   int total = (n + 2 * quiet) * m;
   int ox = x + (size - total) / 2, oy = y + (size - total) / 2;
   tft.fillRect(ox, oy, total, total, 0xFFFF);
   for (int r = 0; r < n; r++)
     for (int c = 0; c < n; c++)
-      if (qrcodegen_getModule(qr, c, r)) tft.fillRect(ox + (c + quiet) * m, oy + (r + quiet) * m, m, m, 0x0000);
+      if (qrcodegen_getModule(qrBuf, c, r)) tft.fillRect(ox + (c + quiet) * m, oy + (r + quiet) * m, m, m, 0x0000);
+  return total;
+}
+
+// Small text (built-in font) wrapped into a column; returns the y below the last line
+int drawSmallText(const String& text, int x, int y, int w, int maxLines, uint16_t color, bool center = true) {
+  if (!text.length() || maxLines < 1) return y;
+  const int MAX = 12;
+  String lines[MAX];
+  int count = 0;
+  useFont(MESSAGE_FONTS[2]);
+  if (!wrapText(text, w, min(maxLines, MAX), lines, count)) count = min(maxLines, MAX); // cut the rest
+  tft.setTextColor(color);
+  for (int i = 0; i < count; i++) {
+    int lx = center ? x + (w - textWidth(lines[i])) / 2 : x;
+    tft.setCursor(lx, y + i * 10);
+    tft.print(lines[i]);
+  }
+  return y + count * 10;
+}
+
+// Title in the bold 9 pt font if it fits the width, otherwise the small font
+void drawTitleText(const String& title, int x, int y, int w, int h, uint16_t color) {
+  tft.setFont(&FreeSansBold9pt7b);
+  if (textWidth(title) <= w) {
+    tft.setTextColor(color);
+    tft.setCursor(x + (w - textWidth(title)) / 2, y + (h + 12) / 2);
+    tft.print(title);
+    tft.setFont(nullptr);
+    return;
+  }
+  tft.setFont(nullptr);
+  drawSmallText(title, x, y + (h - 8) / 2, w, 1, color);
+}
+
+// Text colour for the title on white: the theme's bar colour, unless it is too light
+uint16_t titleOnWhite(const Theme& t) {
+  return (t.header == 0xFC60 || t.header == 0x05E0) ? 0x18E3 : t.header;
+}
+
+// ---- Layout "qr_side" (landscape): big QR on white at the left, logo / title / message right ----
+bool renderQrSide(const Theme& t, const String& title, const String& message, const String& footer,
+                  const String& qrText, bool showLogo) {
+  tft.setRotation(TFT_ROTATION);
+  int n = encodeQr(qrText, 10);
+  if (!n) return false;
+  tft.fillScreen(0xFFFF);                      // the white screen is the QR's quiet zone
+  dotBg = 0xFFFF;
+  // As big as fits the height, but leave a >= 56 px text column when 2 px modules allow it
+  int m = max(2, min((H() - 4) / n, (W() - 12 - 56) / n));
+  int qrW = n * m;
+  if (!drawEncodedQr(4, (H() - qrW) / 2, qrW, 0)) return false;
+  int colX = 4 + qrW + 5, colW = W() - colX - 3;
+  int y = 6;
+  if (showLogo && colW >= STAND_LOGO_W) {
+    drawLogo(colX + (colW - STAND_LOGO_W) / 2, y, 0xFFFF);
+    y += STAND_LOGO_H + 6;
+  }
+  tft.fillRect(colX, y, colW, 2, t.header);    // theme accent line
+  y += 6;
+  y = drawSmallText(title, colX, y, colW, 3, titleOnWhite(t));
+  if (title.length()) y += 4;
+  int footerLines = footer.length() ? 2 : 0;
+  int msgLines = (H() - 4 - footerLines * 10 - y) / 10;
+  y = drawSmallText(message, colX, y, colW, msgLines, 0x18E3);
+  drawSmallText(footer, colX, H() - 3 - footerLines * 10, colW, footerLines, 0x6B4D);
   return true;
 }
 
-// Long QR (e.g. a payment QR): whole screen white (that is the quiet zone), QR as big as fits
-bool drawFullScreenQr(const String& text) {
-  tft.fillScreen(0xFFFF);
-  int size = min(W(), H());
-  if (!drawQr(text, (W() - size) / 2, 0, size, 10, 1)) {
-    tft.setTextColor(0xF800);
-    tft.setCursor(20, 60);
-    tft.print("QR text too long");
-    return false;
+// ---- Layout "qr_portrait": stand mounted upright like a payment standee ----
+// Title bar, the QR as big as possible on white, message (and footer) underneath.
+bool renderQrPortrait(const Theme& t, const String& title, const String& message, const String& footer,
+                      const String& qrText) {
+  tft.setRotation(TFT_ROTATION_PORTRAIT);
+  int n = encodeQr(qrText, 10);
+  if (!n) return false;
+  const int need = (n + 2) * 2;                // smallest QR: 2 px per module, 1-module border
+  int header = title.length() ? 22 : 0;
+  int textLines = (message.length() ? 2 : 0) + (footer.length() ? 1 : 0);
+  // shrink the text area (then the title bar) until the QR fits
+  while (textLines > 0 && header + need + textLines * 10 + 6 > H()) textLines--;
+  if (header + need > H()) header = 0;
+  int textH = textLines ? textLines * 10 + 6 : 0;
+  int qrTop = header, qrH = H() - header - textH;
+
+  tft.fillScreen(t.bg);
+  if (header) {
+    tft.fillRect(0, 0, W(), header, t.header);
+    drawTitleText(title, 2, 0, W() - 4, header, t.headerText);
   }
-  dotBg = 0xFFFF;
+  dotBg = header ? t.header : 0xFFFF;
+  tft.fillRect(0, qrTop, W(), qrH, 0xFFFF);    // white panel = generous quiet zone
+  int size = min(W(), qrH);
+  if (!drawEncodedQr((W() - size) / 2, qrTop + (qrH - size) / 2, size, 1)) return false;
+  if (textLines) {
+    int y = qrTop + qrH + 3;
+    int footerLines = (footer.length() && textLines > (message.length() ? 2 : 0)) ? 1 : 0; // message first
+    int msgLines = textLines - footerLines;
+    y = drawSmallText(message, 2, y, W() - 4, msgLines, t.text);
+    drawSmallText(footer, 2, y, W() - 4, footerLines, t.muted);
+  }
   return true;
 }
 
 // Small red dot in the top-right corner while the server can't be reached
 void drawOfflineDot(bool offline, uint16_t bg) {
   tft.fillCircle(W() - 5, 4, 2, offline ? 0xF800 : bg);
+}
+
+void showQrError() {
+  tft.setRotation(TFT_ROTATION);
+  tft.fillScreen(0xFFFF);
+  tft.setFont(nullptr);
+  tft.setTextSize(1);
+  tft.setTextColor(0xF800);
+  tft.setCursor(32, 60);
+  tft.print("QR text too long");
+  dotBg = 0xFFFF;
 }
 
 // ===================== RENDER THE CONTENT =====================
@@ -284,16 +396,26 @@ void renderContent() {
   if (deserializeJson(doc, contentJson)) return;
 
   Theme t = themeFor(doc["theme"] | "brand");
+  String layout = doc["layout"] | "standard";
   String title = asciiOnly(doc["title"] | "");
   String message = asciiOnly(doc["message"] | "");
   String footer = asciiOnly(doc["footer"] | "");
   String qrText = doc["qr"] | "";
   bool showLogo = doc["show_logo"] | true;
   setBrightness(doc["brightness"] | 100);
-
   offlineShown = false;
-  if (qrText.length() > QR_INLINE_MAX) { drawFullScreenQr(qrText); return; }
 
+  // Payment layouts (need a QR); a long QR in the standard layout uses the side layout
+  if (qrText.length() && layout == "qr_portrait") {
+    if (!renderQrPortrait(t, title, message, footer, qrText)) showQrError();
+    return;
+  }
+  if (qrText.length() && (layout == "qr_side" || qrText.length() > QR_INLINE_MAX)) {
+    if (!renderQrSide(t, title, message, footer, qrText, showLogo)) showQrError();
+    return;
+  }
+
+  tft.setRotation(TFT_ROTATION);
   tft.fillScreen(t.bg);
   dotBg = title.length() ? t.header : t.bg;
   int top = 0, bottom = H();
@@ -325,10 +447,11 @@ void renderContent() {
   if (qrText.length()) {
     int size = min(bodyH, 84);
     int qx = W() - size - 4;
-    if (drawQr(qrText, qx, bodyY + (bodyH - size) / 2, size, 5, 2)) {
+    int drawn = encodeQr(qrText, 5) ? drawEncodedQr(qx, bodyY + (bodyH - size) / 2, size, 2) : 0;
+    if (drawn) {
       textW = qx - textX - 4;
-    } else {
-      drawFullScreenQr(qrText); // does not fit next to the message: use the whole screen
+    } else { // does not fit next to the message
+      if (!renderQrSide(t, title, message, footer, qrText, showLogo)) showQrError();
       return;
     }
   } else if (showLogo) {
@@ -341,6 +464,7 @@ void renderContent() {
 
 // Plain information screen (no content yet / not registered)
 void showInfo(const char* l1, const char* l2, const char* l3 = "") {
+  tft.setRotation(TFT_ROTATION);
   tft.fillScreen(0x0841);
   drawLogo((W() - STAND_LOGO_W) / 2, 8, 0x0841);
   tft.setTextSize(1);

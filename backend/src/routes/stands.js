@@ -24,6 +24,9 @@ const router = express.Router();
 const STAND_TYPE = 'dynamic_stand';
 const ONLINE_MS = 20 * 1000;
 const THEMES = ['dark', 'light', 'brand', 'warm', 'green'];
+// standard: title / message / footer (+ small QR); qr_side: big QR left + text right;
+// qr_portrait: stand mounted upright, big QR in the middle (firmware 1.2.0+)
+const LAYOUTS = ['standard', 'qr_side', 'qr_portrait'];
 // qr: up to 100 sits next to the message; longer (payment QRs, up to 250) fills the screen.
 // Counted in UTF-8 bytes too, so a version-10 QR (271 bytes) always holds it.
 const LIMITS = { title: 24, message: 160, footer: 32, qr: 250 };
@@ -31,6 +34,7 @@ const QR_INLINE_MAX = 100;
 
 const DEFAULT_CONTENT = {
   theme: 'brand',
+  layout: 'standard',
   title: 'Welcome',
   message: 'Powered by Flap',
   footer: '',
@@ -99,6 +103,10 @@ const cleanContent = (input) => {
     if (!THEMES.includes(input.theme)) return { error: `theme must be one of ${THEMES.join(', ')}` };
     out.theme = input.theme;
   }
+  if (input.layout !== undefined) {
+    if (!LAYOUTS.includes(input.layout)) return { error: `layout must be one of ${LAYOUTS.join(', ')}` };
+    out.layout = input.layout;
+  }
   if (input.show_logo !== undefined) out.show_logo = !!input.show_logo;
   if (input.brightness !== undefined) {
     const b = Math.round(Number(input.brightness));
@@ -120,7 +128,7 @@ const requester = (req) => {
 
 router.get('/', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
   const stands = await Device.find({ org_id: req.org_id, device_type: STAND_TYPE }).sort({ name: 1 }).lean();
-  res.json({ status: 'success', stands: stands.map(toClientStand), themes: THEMES, limits: LIMITS, qr_inline_max: QR_INLINE_MAX });
+  res.json({ status: 'success', stands: stands.map(toClientStand), themes: THEMES, layouts: LAYOUTS, limits: LIMITS, qr_inline_max: QR_INLINE_MAX });
 });
 
 router.put('/:device_id', authenticateUserOrKeyScope('write:commands'), async (req, res) => {
@@ -184,7 +192,7 @@ router.get('/poll', async (req, res) => {
 router.get('/:device_id', authenticateUserOrKeyScope('read:devices'), async (req, res) => {
   const device = await Device.findOne({ org_id: req.org_id, device_id: req.params.device_id, device_type: STAND_TYPE }).lean();
   if (!device) return res.status(404).json({ status: 'error', message: 'Stand not found' });
-  res.json({ status: 'success', stand: toClientStand(device), themes: THEMES, limits: LIMITS });
+  res.json({ status: 'success', stand: toClientStand(device), themes: THEMES, layouts: LAYOUTS, limits: LIMITS });
 });
 
 module.exports = router;

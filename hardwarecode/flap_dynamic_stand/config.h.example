@@ -15,3 +15,4 @@
 // #define TFT_BL        -1            // LED wired to 3V3 (no dimming)
 // #define TFT_TAB       INITR_GREENTAB // colours swapped or noise at an edge
 // #define TFT_ROTATION  3             // upside down
+// #define TFT_ROTATION_PORTRAIT 2     // portrait layout the other way up
