@@ -78,7 +78,7 @@
 // ---- Firmware version & OTA updates from the dashboard (Firmware page) ----
 // Bump FLAP_FW_VERSION for every build you upload, or the device sees no update.
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.3.0"
+#define FLAP_FW_VERSION "1.3.1"
 #endif
 #define FLAP_OTA_BOARD "flap_cardreader_tft"
 #include "flap_ota.h"
@@ -581,6 +581,8 @@ bool beginGet(HTTPClient& http, WiFiClient& plain, WiFiClientSecure& secure, con
   if (url.startsWith("https")) { secure.setInsecure(); ok = http.begin(secure, url); }
   else ok = http.begin(plain, url);
   if (!ok) return false;
+  // Close the TLS session when done: an ESP8266 has RAM for only one at a time
+  http.setReuse(false);
   http.addHeader("X-Device-Key", FLAPMAIN_DEVICE_KEY);
   http.setTimeout(6000);
   return true;
@@ -690,15 +692,23 @@ bool fetchLogo() {
   return true;
 }
 
-// Ask the server for a new business screen (only while idle). Returns true if it changed.
-bool pollScreen() {
+// GET /v1/readers/poll in its own scope, so its TLS memory is freed before the logo download
+int getScreenJson(String& body) {
   WiFiClient plain;
   WiFiClientSecure secure;
   HTTPClient http;
-  if (!beginGet(http, plain, secure, readerUrl("/v1/readers/poll") + "&v=" + String(screenVersion))) return false;
+  if (!beginGet(http, plain, secure, readerUrl("/v1/readers/poll") + "&v=" + String(screenVersion))) return -1;
   int code = http.GET();
-  String body = code == 200 ? http.getString() : "";
+  body = code == 200 ? http.getString() : "";
   http.end();
+  return code;
+}
+
+// Ask the server for a new business screen (only while idle). Returns true if the screen changed.
+bool pollScreen() {
+  static String appliedContent;
+  String body;
+  int code = getScreenJson(body);
   if (code != 200) {
     static bool warned = false;
     if (!warned) { warned = true; Serial.printf("[SCREEN] Screen check failed: HTTP %d (server older than 1.3.0, or reader not active)\n", code); }
@@ -710,21 +720,31 @@ bool pollScreen() {
   DynamicJsonDocument d(1536);
 #endif
   if (deserializeJson(d, body) || !(d["changed"] | false)) return false;
-  String logoId = d["content"]["logo_id"] | "";
-  if (logoId != bizLogoId) {
-    if (!logoId.length()) clearLogo();
-    else if (!fetchLogo()) return false; // try again next time
-  }
   String content;
   serializeJson(d["content"], content);
-  screenVersion = d["version"] | 0L;
+  // Text, theme and widgets apply straight away, even if the logo download fails
+  bool textChanged = content != appliedContent;
+  appliedContent = content;
   applyScreen(content);
+  String logoId = d["content"]["logo_id"] | "";
+  bool logoOk = true, logoChanged = false;
+  if (logoId != bizLogoId) {
+    logoChanged = true;
+    if (!logoId.length()) clearLogo();
+    else logoOk = fetchLogo();
+  }
+  if (!logoOk) {
+    // keep the old version so the next check retries the logo
+    Serial.printf("[SCREEN] Logo not downloaded yet (free heap %u), retrying in %lus\n", ESP.getFreeHeap(), READER_POLL_MS / 1000);
+    return textChanged;
+  }
+  screenVersion = d["version"] | 0L;
   if (fsOk) {
     File f = LittleFS.open("/screen.json", "w"); if (f) { f.print(content); f.close(); }
     f = LittleFS.open("/screen.ver", "w"); if (f) { f.print(screenVersion); f.close(); }
   }
   Serial.printf("[SCREEN] New business screen v%ld\n", screenVersion);
-  return true;
+  return textChanged || logoChanged;
 }
 
 // Stream the cardholder photo (64x64 RGB565 LE) straight onto the screen
