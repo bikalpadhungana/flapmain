@@ -23,6 +23,33 @@
   #define TELEMETRY_INTERVAL 5000   // ms between weather broadcasts (same as the Nano AWS)
 #endif
 
+// ---- Online roles (need secrets.h with Wi-Fi + this station's own device ID and key) ----
+// With FLAPMAIN_DEVICE_ID in secrets.h the station keeps Wi-Fi on and is also a gateway:
+#ifndef ENABLE_CLOUD_UPLOAD
+  #define ENABLE_CLOUD_UPLOAD true  // send its own readings straight to FlapMain (host)
+#endif
+#ifndef ENABLE_GATEWAY
+  #define ENABLE_GATEWAY      true  // forward other stations' / walkies' LoRa packets to FlapMain
+#endif
+#ifndef ENABLE_DOWNLINK
+  #define ENABLE_DOWNLINK     true  // send FlapMain app messages out to walkies over LoRa
+#endif
+#ifndef ENABLE_BASE_ACK
+  #define ENABLE_BASE_ACK     true  // confirm walkie broadcasts ("Reached BASE") while online
+#endif
+
+// ---- Air quality (MQ-2 smoke/LPG + MQ-9 CO) ----
+// AQI is estimated from the two gas sensors (US EPA scale 0..500: CO sub-index from MQ-9,
+// smoke sub-index from MQ-2) and is only as good as the sensor calibration.
+#define MQ_SUPPLY_V     5.0f    // heater / module supply
+#define MQ_DIVIDER      1.5f    // AO -> GPIO divider ratio (e.g. 10k top, 20k bottom = 1.5)
+#define MQ_RL_KOHM      10.0f   // load resistor on the module (only scales Rs)
+// R0 = sensor resistance in clean air. 0 = learn it automatically (the cleanest air seen
+// after warm-up, kept in flash). Put a measured value here to fix it.
+#define MQ2_R0_KOHM     0.0f
+#define MQ9_R0_KOHM     0.0f
+#define MQ_WARMUP_MS    180000UL // heaters need ~3 min before readings mean anything
+
 // ---- Calibration ----
 #define WIND_CALIBRATION_K   2.4f   // km/h per anemometer pulse per second
 #define RAIN_MM_PER_TIP      0.173f // mm of rain per tipping-bucket tip
@@ -39,7 +66,7 @@
 #define LORA_RST_PIN    14
 #define LORA_DIO0_PIN   26
 
-#define I2C_SDA_PIN     21   // BMP085/BMP180
+#define I2C_SDA_PIN     21   // BMP280 (0x76/0x77) or BMP085/BMP180 (0x77), found automatically
 #define I2C_SCL_PIN     22
 
 #define DHT_PIN         4    // DHT22 data
@@ -51,6 +78,7 @@
 
 #define LDR_PIN         32   // ADC1_CH4  light sensor
 #define MQ9_PIN         33   // ADC1_CH5  MQ-9 gas: its AO swings to 5 V, use a divider!
+#define MQ2_PIN         36   // ADC1_CH0 (VP) MQ-2 smoke/LPG: 5 V AO, use a divider like the MQ-9!
 #define BATT_PIN        34   // ADC1_CH6  battery divider (input-only pin)
 #define RAIN_PIN        35   // ADC1_CH7  tipping bucket (input-only, no internal
                              //           pull-up: add 10k to 3.3 V for a bare reed switch)

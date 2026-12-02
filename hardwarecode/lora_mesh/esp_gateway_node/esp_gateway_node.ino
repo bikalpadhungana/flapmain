@@ -623,6 +623,8 @@ void forwardMessageToCloudApi(const LoRaMeshPacket &pkt, int rssi, float snr) {
   postData += "\"hops_left\":" + String(pkt.ttl) + ",";
   postData += "\"rssi\":" + String(rssi) + ",";
   postData += "\"snr\":" + String(snr, 1) + ",";
+  // Message ID lets the server drop copies heard by other gateways (e.g. ESP32 stations)
+  postData += "\"msg_id\":" + String(((uint16_t)pkt.msgIdHi << 8) | pkt.msgIdLo) + ",";
   postData += "\"time\":\"" + timeClient.getFormattedTime() + "\"";
   postData += "}";
 

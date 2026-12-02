@@ -27,6 +27,9 @@ const MeshMessageSchema = new mongoose.Schema(
     // confirmed = the target walkie sent an ACK back (direct messages only)
     delivered: { type: Boolean, default: false },
     delivery_attempts: { type: Number, default: 0 },
+    // When a gateway last picked it up: other gateways skip it for a while, so a message
+    // is not sent twice when several gateways poll the outbox
+    claimed_at: { type: Date, default: null },
     confirmed: { type: Boolean, default: false },
     confirmed_by: { type: Number, default: null },
     confirmed_at: { type: Date, default: null },

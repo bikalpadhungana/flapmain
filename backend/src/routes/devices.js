@@ -292,6 +292,18 @@ const processTelemetry = async (req, res) => {
 
     if (payload.mq3_gas !== undefined) validatedPayload.mq3_gas = Number(payload.mq3_gas);
     if (payload.mq9_gas !== undefined) validatedPayload.mq9_gas = Number(payload.mq9_gas);
+    // MQ-2 smoke / LPG sensor and the gas-based air quality index (ESP32 AWS 1.2.0+)
+    for (const key of ['mq2_gas', 'aqi', 'co_ppm', 'smoke_ppm']) {
+      if (payload[key] !== undefined && Number.isFinite(Number(payload[key]))) validatedPayload[key] = Number(payload[key]);
+    }
+    // Over LoRa these ride in the weather packet's text: "RAIN:1.23;MQ2:456;AQI:87"
+    if (typeof payload.text_msg === 'string' && payload.text_msg.startsWith('RAIN:')) {
+      for (const [tag, key] of [['MQ2', 'mq2_gas'], ['AQI', 'aqi']]) {
+        const m = payload.text_msg.match(new RegExp(`(?:^|;)${tag}:(-?\\d+(?:\\.\\d+)?)`));
+        if (m && validatedPayload[key] === undefined) validatedPayload[key] = Number(m[1]);
+      }
+    }
+    if (validatedPayload.aqi !== undefined && !(validatedPayload.aqi >= 0 && validatedPayload.aqi <= 500)) delete validatedPayload.aqi;
     if (payload.battery_mv !== undefined) validatedPayload.battery_mv = Number(payload.battery_mv);
     if (payload.mesh_origin_node !== undefined) validatedPayload.mesh_origin_node = Number(payload.mesh_origin_node);
     if (payload.target_node !== undefined) validatedPayload.target_node = Number(payload.target_node);
@@ -352,8 +364,16 @@ const processTelemetry = async (req, res) => {
     }
 
     // 5. Air Quality & Gas Hazard Leveling
-    if (validatedPayload.mq9_gas !== undefined || validatedPayload.mq3_gas !== undefined) {
-      const gas = Math.max(validatedPayload.mq9_gas || 0, validatedPayload.mq3_gas || 0);
+    if (validatedPayload.aqi !== undefined) {
+      // Gas-based AQI computed on the station (US EPA scale, CO + smoke)
+      const aqi = validatedPayload.aqi;
+      const cats = [[50, 'GOOD', 'CLEAN'], [100, 'MODERATE', 'MODERATE'], [150, 'UNHEALTHY_SENSITIVE', 'UNHEALTHY'],
+        [200, 'UNHEALTHY', 'UNHEALTHY'], [300, 'VERY_UNHEALTHY', 'HAZARDOUS'], [Infinity, 'HAZARDOUS', 'HAZARDOUS']];
+      const [, category, level] = cats.find(([max]) => aqi <= max);
+      validatedPayload.aqi_category = category;
+      validatedPayload.air_quality_level = level;
+    } else if (validatedPayload.mq9_gas !== undefined || validatedPayload.mq3_gas !== undefined || validatedPayload.mq2_gas !== undefined) {
+      const gas = Math.max(validatedPayload.mq9_gas || 0, validatedPayload.mq3_gas || 0, validatedPayload.mq2_gas || 0);
       if (gas < 250) validatedPayload.air_quality_level = 'CLEAN';
       else if (gas < 500) validatedPayload.air_quality_level = 'MODERATE';
       else if (gas < 750) validatedPayload.air_quality_level = 'UNHEALTHY';
@@ -1938,9 +1958,26 @@ const recentMeshMessages = async (limit = 100) => {
  * @route   POST /v1/devices/messages
  * @desc    Uplink endpoint for ESP Gateway to post text/SOS messages from LoRa Mesh walkie-talkies
  */
+// The same walkie packet can reach the server through several gateways (the ESP gateway
+// and ESP32 weather stations acting as gateways): keep it once when msg_id is sent.
+const recentUplinks = new Map(); // "origin:msg_id" -> time
+const UPLINK_DEDUP_MS = 2 * 60 * 1000;
+const isDuplicateUplink = (origin, msgId) => {
+  if (msgId === undefined || msgId === null || !Number.isFinite(Number(msgId))) return false;
+  const now = Date.now();
+  for (const [k, t] of recentUplinks) { if (now - t > UPLINK_DEDUP_MS) recentUplinks.delete(k); else break; }
+  const key = `${Number(origin) || 0}:${Number(msgId)}`;
+  if (recentUplinks.has(key)) return true;
+  recentUplinks.set(key, now);
+  return false;
+};
+
 router.post('/messages', requireDeviceOrUser, async (req, res) => {
   try {
     const { gateway_id, origin_node, target_node, message_type, text, alert_level, battery_mv, hops_left, rssi, snr } = req.body;
+    if (isDuplicateUplink(origin_node, req.body.msg_id)) {
+      return res.status(200).json({ status: 'duplicate', message: 'Message already received via another gateway' });
+    }
     const parsed = parseMeshText(text, { messageType: message_type, alertLevel: alert_level });
 
     console.log(`[LORA MESH UPLINK ${parsed.kind.toUpperCase()}]: Node #${origin_node} -> Target #${target_node || 0} (${message_type}): "${text}" (Alert: ${alert_level}, RSSI: ${rssi}dBm)`);
@@ -2194,6 +2231,7 @@ router.get('/sos/history', authenticateUser, async (req, res) => {
  * @route   GET /v1/devices/:id/outbox
  * @desc    Poll pending downlink outbox messages for ESP Gateway
  */
+const OUTBOX_CLAIM_MS = 30 * 1000;
 router.get('/:id/outbox', requireDeviceOrUser, async (req, res) => {
   try {
     // Oldest undelivered downlink that is still within its retry budget and age.
@@ -2203,8 +2241,10 @@ router.get('/:id/outbox', requireDeviceOrUser, async (req, res) => {
         delivered: false,
         delivery_attempts: { $lt: OUTBOX_MAX_ATTEMPTS },
         timestamp: { $gte: new Date(Date.now() - OUTBOX_MAX_AGE_MS) },
+        // picked up by another gateway in the last 30 s: wait for its delivery report
+        $or: [{ claimed_at: null }, { claimed_at: { $lt: new Date(Date.now() - OUTBOX_CLAIM_MS) } }],
       },
-      { $inc: { delivery_attempts: 1 } },
+      { $inc: { delivery_attempts: 1 }, $set: { claimed_at: new Date() } },
       { sort: { timestamp: 1 }, new: true }
     ).lean();
 
@@ -2427,6 +2467,11 @@ router.get('/telemetry/history', authenticateUser, async (req, res) => {
         rainMm: r.payload?.rain_mm !== undefined ? Number(r.payload.rain_mm) : (r.payload?.rain_tips !== undefined ? Number(r.payload.rain_tips) : (r.payload?.rainfall !== undefined ? Number(r.payload.rainfall) : null)),
         mq3Gas: r.payload?.mq3_gas !== undefined ? Number(r.payload.mq3_gas) : (r.payload?.mq9_gas !== undefined ? Number(r.payload.mq9_gas) : null),
         mq9Gas: r.payload?.mq9_gas !== undefined ? Number(r.payload.mq9_gas) : (r.payload?.mq3_gas !== undefined ? Number(r.payload.mq3_gas) : null),
+        mq2Gas: r.payload?.mq2_gas !== undefined ? Number(r.payload.mq2_gas) : null,
+        aqi: r.payload?.aqi !== undefined ? Number(r.payload.aqi) : null,
+        aqiCategory: r.payload?.aqi_category || null,
+        coPpm: r.payload?.co_ppm !== undefined ? Number(r.payload.co_ppm) : null,
+        smokePpm: r.payload?.smoke_ppm !== undefined ? Number(r.payload.smoke_ppm) : null,
         pressure: r.payload?.pressure !== undefined ? Number(r.payload.pressure) : null,
         altitude: r.payload?.altitude !== undefined ? Number(r.payload.altitude) : (r.payload?.pressure ? Number((44330 * (1 - Math.pow(r.payload.pressure / 101325, 0.1903))).toFixed(1)) : null),
         light: r.payload?.light !== undefined ? Number(r.payload.light) : null,

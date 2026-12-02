@@ -80,6 +80,8 @@ const createInitialNode = (nodeId = 1, meta = {}) => {
     light: null,
     mq9Gas: null,
     mq3Gas: null,
+    mq2Gas: null,
+    aqi: null,
     rainMm: 0.0,
     rainTips: 0,
     batteryMv: null,
@@ -211,6 +213,8 @@ const WeatherMonitor = () => {
                   windSpeed: r.windSpeed !== null ? r.windSpeed : updated[rNode].windSpeed,
                   mq9Gas: r.mq9Gas !== null ? r.mq9Gas : updated[rNode].mq9Gas,
                   mq3Gas: r.mq3Gas !== null ? r.mq3Gas : updated[rNode].mq3Gas,
+                  mq2Gas: r.mq2Gas ?? updated[rNode].mq2Gas,
+                  aqi: r.aqi ?? updated[rNode].aqi,
                   rainMm: r.rainMm !== null && r.rainMm !== undefined ? r.rainMm : (r.rainTips !== null && r.rainTips !== undefined ? r.rainTips : updated[rNode].rainMm),
                   rainTips: r.rainTips !== null && r.rainTips !== undefined ? r.rainTips : (r.rainMm !== null && r.rainMm !== undefined ? r.rainMm : updated[rNode].rainTips),
                   pressure: r.pressure !== null ? r.pressure : updated[rNode].pressure,
@@ -485,6 +489,8 @@ const WeatherMonitor = () => {
               light: payload.light !== undefined ? Number(payload.light) : existing.light,
               mq9Gas: gasVal,
               mq3Gas: gasVal,
+              mq2Gas: payload.mq2_gas !== undefined ? Number(payload.mq2_gas) : existing.mq2Gas,
+              aqi: payload.aqi !== undefined ? Number(payload.aqi) : existing.aqi,
               rainMm: rainVal !== null ? rainVal : existing.rainMm,
               rainTips: payload.rain_tips !== undefined ? Number(payload.rain_tips) : existing.rainTips,
               batteryMv: payload.battery_mv !== undefined ? Number(payload.battery_mv) : existing.batteryMv,
@@ -529,6 +535,8 @@ const WeatherMonitor = () => {
                 rainTips: payload.rain_tips !== undefined ? Number(payload.rain_tips) : null,
                 mq9Gas: gasVal,
                 mq3Gas: gasVal,
+                mq2Gas: payload.mq2_gas !== undefined ? Number(payload.mq2_gas) : null,
+                aqi: payload.aqi !== undefined ? Number(payload.aqi) : null,
                 pressure: payload.pressure !== undefined ? Number(payload.pressure) : null,
                 light: payload.light !== undefined ? Number(payload.light) : null,
                 batteryMv: payload.battery_mv !== undefined ? Number(payload.battery_mv) : null,
@@ -556,6 +564,17 @@ const WeatherMonitor = () => {
     if (val < 300) return { label: 'Clean Air / Normal', color: '#10b981', bg: 'rgba(16, 185, 129, 0.15)' };
     if (val < 600) return { label: 'Moderate Gas', color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.15)' };
     return { label: 'HIGH GAS ALERT', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.2)' };
+  };
+
+  // Gas-based AQI from ESP32 stations with MQ-2 + MQ-9 (US EPA scale)
+  const getAqiStatus = (aqi) => {
+    if (aqi === null || aqi === undefined) return null;
+    if (aqi <= 50) return { label: 'Good', color: '#10b981', bg: 'rgba(16, 185, 129, 0.15)' };
+    if (aqi <= 100) return { label: 'Moderate', color: '#eab308', bg: 'rgba(234, 179, 8, 0.15)' };
+    if (aqi <= 150) return { label: 'Unhealthy for sensitive groups', color: '#f97316', bg: 'rgba(249, 115, 22, 0.15)' };
+    if (aqi <= 200) return { label: 'Unhealthy', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.2)' };
+    if (aqi <= 300) return { label: 'Very unhealthy', color: '#a855f7', bg: 'rgba(168, 85, 247, 0.2)' };
+    return { label: 'Hazardous', color: '#9f1239', bg: 'rgba(159, 18, 57, 0.25)' };
   };
 
   const getBatteryStatus = (mv, pct) => {
@@ -812,6 +831,14 @@ const WeatherMonitor = () => {
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                       {getGasStatus(node.mq9Gas ?? node.mq3Gas).label}
                     </div>
+                    {(node.aqi !== null && node.aqi !== undefined) && (
+                      <div style={{ fontSize: '0.72rem', fontWeight: 700, color: getAqiStatus(node.aqi).color }}>
+                        AQI {node.aqi} · {getAqiStatus(node.aqi).label}
+                      </div>
+                    )}
+                    {(node.mq2Gas !== null && node.mq2Gas !== undefined) && (
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>MQ-2 {node.mq2Gas}</div>
+                    )}
                   </div>
 
                   <div style={{ background: 'var(--bg-app)', padding: '10px 12px', borderRadius: 10, border: '1px solid var(--border-subtle)' }}>
@@ -1047,6 +1074,23 @@ const WeatherMonitor = () => {
             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>
               MQ-9 Gas Sensor — CO & Flammable Gas (Pin A2)
             </div>
+            {(weatherData.aqi !== null && weatherData.aqi !== undefined) && (
+              <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{
+                  fontSize: '0.75rem', fontWeight: 800, padding: '2px 8px', borderRadius: 8,
+                  color: getAqiStatus(weatherData.aqi).color, background: getAqiStatus(weatherData.aqi).bg,
+                  border: `1px solid ${getAqiStatus(weatherData.aqi).color}`
+                }}>
+                  AQI {weatherData.aqi} · {getAqiStatus(weatherData.aqi).label}
+                </span>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>estimated from MQ-2 + MQ-9</span>
+              </div>
+            )}
+            {(weatherData.mq2Gas !== null && weatherData.mq2Gas !== undefined) && (
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>
+                MQ-2 smoke / LPG: <strong style={{ color: 'var(--text-main)' }}>{weatherData.mq2Gas}</strong> ADC
+              </div>
+            )}
           </div>
 
           {/* Barometric Pressure */}
