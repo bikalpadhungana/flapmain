@@ -21,6 +21,7 @@ const KNOWN_BOARDS = [
   { id: 'esp8266_flap_switch', label: 'Flap switch (ESP8266)', lora: false },
   { id: 'esp8266_door_lock', label: 'Door lock (ESP8266)', lora: false },
   { id: 'flap_dynamic_stand', label: 'Dynamic stand (ESP32)', lora: false },
+  { id: 'flap_dynamic_stand_3.5', label: 'Dynamic stand 3.5" (ESP32)', lora: false },
 ];
 const boardLabel = (id) => KNOWN_BOARDS.find((b) => b.id === id)?.label || id;
 

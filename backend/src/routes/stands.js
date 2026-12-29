@@ -98,6 +98,7 @@ const toClientStand = (d) => {
     last_poll: lastPoll,
     online: !!lastPoll && Date.now() - lastPoll.getTime() < ONLINE_MS,
     firmware: d.firmware?.version || '',
+    board: d.firmware?.board || '',
     logo: d.stand?.logo?.id ? { id: d.stand.logo.id, w: d.stand.logo.w, h: d.stand.logo.h, updated_at: d.stand.logo.updated_at } : null,
   };
 };

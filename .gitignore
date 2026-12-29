@@ -42,3 +42,4 @@ hardwarecode/flap_cardreader_tft/config.h
 
 # Dynamic stand settings (Wi-Fi password, device key)
 hardwarecode/flap_dynamic_stand/config.h
+hardwarecode/flap_dynamic_stand_3.5/config.h

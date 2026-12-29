@@ -1,0 +1,33 @@
+// Copy this file to config.h (same folder) and fill it in. config.h is git-ignored.
+#pragma once
+
+#define WIFI_SSID           "your-wifi"
+#define WIFI_PASSWORD       "your-wifi-password"
+
+// Server: VPS, or http://<backend-ip>:5003 for a local backend
+#define FLAPMAIN_SERVER     "https://main.esainnovation.com"
+// From the dashboard (Hardware & Devices, device type "dynamic_stand"): ID and its OWN key
+#define FLAPMAIN_DEVICE_ID  "flap-stand-35-01"
+#define FLAPMAIN_DEVICE_KEY "flap_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+// ---- Optional display & polling overrides (ESP32 + 3.5" 8-bit parallel TFT LCD Shield) ----
+// #define STAND_POLL_MS         4000       // how often to check for new content
+// #define TFT_DRIVER            Panel_ILI9486 // auto-detects ILI9486/ILI9488/ST7796 if omitted; or force Panel_ILI9481
+// #define TFT_RST               32
+// #define TFT_CS                33
+// #define TFT_RS                25
+// #define TFT_WR                26
+// #define TFT_RD                27
+// #define TFT_D0                4
+// #define TFT_D1                16
+// #define TFT_D2                17
+// #define TFT_D3                18
+// #define TFT_D4                19
+// #define TFT_D5                21
+// #define TFT_D6                22
+// #define TFT_D7                23
+// #define TFT_BUS_FREQ          16000000   // lower to 10000000 if using long loose jumpers
+// #define TFT_ROTATION          1          // landscape 480x320; 3 = upside down
+// #define TFT_ROTATION_PORTRAIT 0          // portrait 320x480; 2 = upside down
+// #define TFT_INVERT            false      // true if colours appear inverted
+// #define TFT_RGB_ORDER         false      // true if red and blue are swapped

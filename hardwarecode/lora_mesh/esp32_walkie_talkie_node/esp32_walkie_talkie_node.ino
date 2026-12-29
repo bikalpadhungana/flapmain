@@ -1,7 +1,7 @@
 /*
  * =================================================================================
  * FLAPMAIN LORA MESH WALKIE-TALKIE — ESP32 EDITION
- * ESP32 DevKit + SX1278 LoRa + SH1106/SSD1306 OLED + 2 buttons + buzzer
+ * ESP32 DevKit + SX1278 LoRa + SH1106/SSD1306 OLED + 2 buttons + INMP441 mic + MAX98357A speaker
  *
  * Same 58-byte LoRaMeshPacket as every other FlapMain node.
  *  - Direct messages are confirmed with an ACK and re-sent if none arrives.
@@ -17,6 +17,7 @@
 
 #include "lora_mesh_protocol.h"
 #include "config.h"
+#include "voice_audio.h"
 // Optional: Wi-Fi + key for OTA updates (copy secrets.h.example to secrets.h).
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -27,7 +28,7 @@
 // Scheme -> "Minimal SPIFFS (1.9MB APP with OTA)". With Bluetooth + Wi-Fi the walkie is
 // 1.9 MB and does not fit the default 1.3 MB app slot ("Sketch too big").
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.1.1"
+#define FLAP_FW_VERSION "1.2.0"
 #endif
 #define FLAP_OTA_BOARD "esp32_walkie_talkie_node"
 #if defined(WALKIE_OTA) && WALKIE_OTA && defined(OTA_WIFI_SSID) && defined(OTA_SERVER) && defined(OTA_DEVICE_KEY)
@@ -106,8 +107,15 @@ int oledSda = OLED_SDA_PIN, oledScl = OLED_SCL_PIN;
 // True if `pin` is used by something else in config.h (never probe those as I2C).
 bool pinInUse(int pin) {
   const int used[] = {LORA_SCK_PIN, LORA_MISO_PIN, LORA_MOSI_PIN, LORA_SS_PIN, LORA_RST_PIN, LORA_DIO0_PIN,
-                      BTN_SELECT_PIN, BTN_CLICK_PIN, BUZZER_PIN, STATUS_LED_PIN, BATT_PIN};
+                      BTN_SELECT_PIN, BTN_CLICK_PIN, BATT_PIN};
   for (int u : used) if (u == pin) return true;
+#if defined(BTN_PTT_PIN) && BTN_PTT_PIN >= 0
+  if (pin == BTN_PTT_PIN) return true;
+#endif
+#if VOICE_ENABLED
+  if (pin == MIC_I2S_SCK_PIN || pin == MIC_I2S_WS_PIN || pin == MIC_I2S_SD_PIN ||
+      pin == SPK_I2S_BCLK_PIN || pin == SPK_I2S_LRC_PIN || pin == SPK_I2S_DIN_PIN) return true;
+#endif
   return false;
 }
 
@@ -340,7 +348,7 @@ const uint8_t TARGET_COUNT = sizeof(TARGETS);
 uint8_t targetIdx = 0;
 
 // UI
-enum Screen : uint8_t { SCR_HOME, SCR_MENU, SCR_QUICK_SMS, SCR_INBOX, SCR_TARGET, SCR_SOS_CONFIRM, SCR_SPLASH };
+enum Screen : uint8_t { SCR_HOME, SCR_MENU, SCR_VOICE_PTT, SCR_QUICK_SMS, SCR_INBOX, SCR_TARGET, SCR_SOS_CONFIRM, SCR_SPLASH };
 Screen screen = SCR_HOME;
 uint8_t menuIdx = 0, presetIdx = 0, targetSelIdx = 0;
 char splash1[22] = "", splash2[22] = "";
@@ -348,6 +356,15 @@ unsigned long splashUntil = 0;
 bool needRedraw = true;
 bool loraOk = false;              // SX1278 answered at init; retried every 10 s if not
 unsigned long loraRetryAt = 0;
+
+#if VOICE_ENABLED
+VoiceAudio voiceAudio;
+VoiceClip  voiceClip;
+bool voiceReady = false;
+uint32_t voiceSeenCache[8] = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+                              0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF};
+uint8_t voiceSeenIdx = 0;
+#endif
 
 // =================================================================================
 // Helpers
@@ -363,16 +380,20 @@ int bondedPhoneCount() {
 bool pairWindowOpen() { return (long)(pairWindowUntil - millis()) > 0 || bondedPhoneCount() <= 0; }
 
 void beep(uint16_t freq, uint16_t ms) {
-#if BUZZER_PIN > 0
-  tone(BUZZER_PIN, freq, ms);
+#if VOICE_ENABLED
+  if (voiceReady) voiceAudio.playTone(freq, ms);
+#else
+  (void)freq; (void)ms;
 #endif
 }
 
 void alarmSound() {
-#if BUZZER_PIN > 0
-  for (uint8_t i = 0; i < 2; i++) {
-    tone(BUZZER_PIN, 2400, 80); delay(90);
-    tone(BUZZER_PIN, 1600, 80); delay(90);
+#if VOICE_ENABLED
+  if (voiceReady) {
+    for (uint8_t i = 0; i < 2; i++) {
+      voiceAudio.playTone(2400, 80);
+      voiceAudio.playTone(1600, 80);
+    }
   }
 #endif
 }
@@ -520,16 +541,42 @@ void drawScreen() {
 
     case SCR_MENU: {
       header("MAIN MENU");
-      static const char *items[] = {"Quick SMS", "Inbox", "Send SOS Alert", "Target Node", "Back"};
-      const uint8_t n = 5;
+      static const char *items[] = {
+        "Voice PTT", "Quick SMS", "Inbox", "Replay Voice", "Voice Test", "Send SOS Alert", "Target Node", "Back"
+      };
+      const uint8_t n = 8;
       uint8_t top = menuIdx >= 4 ? menuIdx - 3 : 0;
       for (uint8_t i = 0; i < 4 && top + i < n; i++) {
         uint8_t k = top + i;
-        if (k == 1) snprintf(line, sizeof(line), "%u.Inbox (%u)", k + 1, inboxCount);
+        if (k == 2) snprintf(line, sizeof(line), "%u.Inbox (%u)", k + 1, inboxCount);
         else snprintf(line, sizeof(line), "%u.%s", k + 1, items[k]);
         row(2 + i, line, k == menuIdx);
       }
       footer("Next", "Enter");
+      break;
+    }
+
+    case SCR_VOICE_PTT: {
+      nodeName(TARGETS[targetIdx], name, sizeof(name));
+      snprintf(line, sizeof(line), "VOICE -> %s", TARGETS[targetIdx] == 0 ? "ALL" : name);
+      header(line);
+#if VOICE_ENABLED
+      row(2, "Hold [C] to Talk", true);
+      snprintf(line, sizeof(line), "Max %us | Vol %u%%", (unsigned)VOICE_MAX_SECONDS, voiceAudio.getVolume());
+      row(3, line);
+      if (voiceClip.valid) {
+        nodeName(voiceClip.originNode == myNodeId ? myNodeId : voiceClip.originNode, name, sizeof(name));
+        snprintf(line, sizeof(line), "Clip: %.1fs (%s)", voiceClip.durationMs() / 1000.0f, name);
+      } else {
+        snprintf(line, sizeof(line), voiceReady ? "Mic+Spk Ready" : "Audio init err");
+      }
+      row(4, line);
+      footer("Back", "TALK");
+#else
+      row(2, "Voice disabled");
+      row(3, "VOICE_ENABLED=0");
+      footer("Back", "---");
+#endif
       break;
     }
 
@@ -597,11 +644,9 @@ void drawScreen() {
 // =================================================================================
 bool transmitPacket(const LoRaMeshPacket &pkt) {
   if (!loraOk) return false;
-  digitalWrite(STATUS_LED_PIN, HIGH);
   LoRa.beginPacket();
   LoRa.write((const uint8_t *)&pkt, sizeof(pkt));
   bool ok = LoRa.endPacket() == 1;
-  digitalWrite(STATUS_LED_PIN, LOW);
   LoRa.receive();
   return ok;
 }
@@ -719,9 +764,25 @@ void saveToInbox(const LoRaMeshPacket &pkt, int rssi) {
   if (unreadCount < 99) unreadCount++;
 }
 
+#if VOICE_ENABLED
+void handleVoiceInitPacket(const VoiceInitPacket &hdr, int rssi, float snr);
+#endif
+
 void processIncomingPacket(int size) {
   int rssi = LoRa.packetRssi();
   float snr = LoRa.packetSnr();
+#if VOICE_ENABLED
+  if (size == (int)sizeof(VoiceInitPacket)) {
+    VoiceInitPacket hdr;
+    LoRa.readBytes((uint8_t *)&hdr, sizeof(hdr));
+    if (memcmp(hdr.magic, "FVI\x01", 4) == 0) {
+      handleVoiceInitPacket(hdr, rssi, snr);
+      return;
+    }
+    Log.printf("⚠️ [RX REJECT] %d bytes; unknown header\n", size);
+    return;
+  }
+#endif
   if (size != (int)sizeof(LoRaMeshPacket)) {
     Log.printf("⚠️ [RX REJECT] %d bytes; expected 58 (sender needs the current lora_mesh_protocol.h)\n", size);
     while (LoRa.available()) LoRa.read();
@@ -818,7 +879,7 @@ void triggerSos() {
 }
 
 // =================================================================================
-// Buttons
+// Buttons (declared before Voice TX/RX so incoming voice handler can reset SELECT)
 // =================================================================================
 enum ButtonEvent : uint8_t { BTN_NONE, BTN_SHORT, BTN_LONG };
 
@@ -861,12 +922,399 @@ struct Button {
   }
 };
 Button btnSelect, btnClick;
+#if defined(BTN_PTT_PIN) && BTN_PTT_PIN >= 0
+Button btnPtt;
+#endif
+
+// =================================================================================
+// Voice TX / RX / Loopback (INMP441 + MAX98357A)
+// =================================================================================
+#if VOICE_ENABLED
+void setLoraMeshMode() {
+  if (!loraOk) return;
+  LoRa.idle();
+  LoRa.setSpreadingFactor(LORA_SPREADING_FACTOR);
+  LoRa.setSignalBandwidth(LORA_BANDWIDTH);
+  LoRa.setCodingRate4(LORA_CODING_RATE);
+  LoRa.enableCrc();
+  LoRa.receive();
+}
+
+void setLoraVoiceMode(uint8_t sf, uint16_t bwKhz, uint8_t cr) {
+  if (!loraOk) return;
+  LoRa.idle();
+  LoRa.setSpreadingFactor(sf);
+  LoRa.setSignalBandwidth((long)bwKhz * 1000L);
+  LoRa.setCodingRate4(cr);
+  LoRa.enableCrc();
+}
+
+bool voiceSeen(uint8_t origin, uint16_t sessionId) {
+  uint32_t key = ((uint32_t)origin << 16) | (uint32_t)sessionId;
+  for (uint8_t i = 0; i < 8; i++) {
+    if (voiceSeenCache[i] == key) return true;
+  }
+  return false;
+}
+
+void markVoiceSeen(uint8_t origin, uint16_t sessionId) {
+  uint32_t key = ((uint32_t)origin << 16) | (uint32_t)sessionId;
+  voiceSeenCache[voiceSeenIdx] = key;
+  voiceSeenIdx = (voiceSeenIdx + 1) % 8;
+}
+
+void drawVoiceStatus(const char *title, const char *line1, const char *line2, uint8_t barPct, const char *ftrL, const char *ftrR) {
+  if (!oledPresent) return;
+  display.clear();
+  display.setTextSize(1);
+  display.setTextWrap(false);
+  header(title);
+  row(2, line1, true);
+  row(3, line2);
+  // Progress / VU bar on row 4 (y=33..41)
+  display.drawRect(0, 34, 128, 9, 1);
+  uint8_t w = (uint8_t)min<int>(124, (124 * (int)barPct) / 100);
+  if (w > 0) display.fillRect(2, 36, w, 5, 1);
+  footer(ftrL, ftrR);
+  display.show();
+}
+
+void saveVoiceSummaryToInbox(uint8_t origin, uint8_t target, int rssi, uint32_t durMs, uint16_t got, uint16_t total) {
+  LoRaMeshPacket fake;
+  memset(&fake, 0, sizeof(fake));
+  fake.originNode = origin;
+  fake.targetNode = target;
+  fake.packetType = PKT_TYPE_TEXT;
+  fake.alert_level = 0;
+  if (got >= total) snprintf(fake.text_msg, sizeof(fake.text_msg), "[Voice %.1fs]", durMs / 1000.0f);
+  else snprintf(fake.text_msg, sizeof(fake.text_msg), "[Voice %.1fs %u/%u]", durMs / 1000.0f, got, total);
+  saveToInbox(fake, rssi);
+  lastRxDirect = (target == myNodeId);
+}
+
+void playLastVoiceClip() {
+  if (!voiceReady) {
+    Console.println("ERR:Voice hardware not initialized");
+    splash("AUDIO ERROR", "Check I2S wiring");
+    return;
+  }
+  if (!voiceClip.valid || voiceClip.totalChunks == 0) {
+    Console.println("ERR:No voice clip to replay");
+    splash("NO VOICE CLIP", "Nothing recorded");
+    return;
+  }
+  char name[9], l1[22], l2[22];
+  nodeName(voiceClip.originNode, name, sizeof(name));
+  snprintf(l1, sizeof(l1), "From %s (%.1fs)", name, voiceClip.durationMs() / 1000.0f);
+  snprintf(l2, sizeof(l2), "%u/%u chunks", voiceClip.receivedChunks, voiceClip.totalChunks);
+  drawVoiceStatus("PLAYING VOICE", l1, l2, 100, "---", "---");
+  voiceAudio.playClip(voiceClip);
+  needRedraw = true;
+}
+
+bool recordVoiceClip(uint32_t fixedDurationMs, bool holdClick, bool holdPttPin, uint8_t target) {
+  if (!voiceReady) {
+    Console.println("ERR:Voice hardware not ready");
+    splash("AUDIO ERROR", "Check INMP441");
+    return false;
+  }
+
+  // Cue tone before opening mic, then pause briefly so speaker doesn't feed into mic
+  voiceAudio.playTone(1300, 45);
+  delay(40);
+  voiceAudio.prepareMicCapture();
+
+  voiceClip.clear();
+  voiceClip.originNode = myNodeId;
+  voiceClip.targetNode = target;
+  voiceClip.sampleRate = VOICE_SAMPLE_RATE;
+
+  ImaAdpcmState enc = {0, 0};
+  int16_t pcm8k[VOICE_CHUNK_SAMPLES];
+  unsigned long startedAt = millis();
+  unsigned long lastOledAt = 0;
+  uint32_t maxMs = fixedDurationMs > 0 ? min<uint32_t>(fixedDurationMs, VOICE_MAX_SECONDS * 1000UL)
+                                       : (VOICE_MAX_SECONDS * 1000UL);
+  uint16_t chunkIdx = 0;
+
+  Log.println("🎙️ [VOICE REC] Recording...");
+  while (chunkIdx < VOICE_MAX_CHUNKS) {
+    if (holdClick && digitalRead(BTN_CLICK_PIN) == HIGH) break;
+    if (holdPttPin && BTN_PTT_PIN >= 0 && digitalRead(BTN_PTT_PIN) == HIGH) break;
+    unsigned long elapsed = millis() - startedAt;
+    if (elapsed >= maxMs) break;
+
+    uint8_t vu = 0;
+    size_t got = voiceAudio.readMic8k(pcm8k, VOICE_CHUNK_SAMPLES, vu);
+    if (got == 0) break;
+
+    // Encode chunk and store exact starting predictor/stepIndex in chunk header
+    VoiceChunkMeta &m = voiceClip.meta[chunkIdx];
+    m.predictor = enc.valprev;
+    m.stepIndex = enc.index;
+    uint8_t *dst = &voiceClip.data[chunkIdx * VOICE_CHUNK_BYTES];
+    size_t pairs = got / 2;
+    for (size_t i = 0; i < pairs; i++) {
+      uint8_t n0 = imaAdpcmEncodeSample(pcm8k[i * 2], enc);
+      uint8_t n1 = imaAdpcmEncodeSample(pcm8k[i * 2 + 1], enc);
+      dst[i] = (uint8_t)((n1 << 4) | (n0 & 0x0F));
+    }
+    m.len = (uint8_t)pairs;
+    m.received = 1;
+    chunkIdx++;
+
+    if (millis() - lastOledAt >= 160) {
+      lastOledAt = millis();
+      char title[22], l1[22], l2[22], name[9];
+      nodeName(target, name, sizeof(name));
+      snprintf(title, sizeof(title), fixedDurationMs ? "VOICE TEST" : "REC -> %s", target == 0 ? "ALL" : name);
+      snprintf(l1, sizeof(l1), "REC %.1fs / %us", (millis() - startedAt) / 1000.0f, (unsigned)(maxMs / 1000));
+      snprintf(l2, sizeof(l2), "Mic level: %u%%", vu);
+      drawVoiceStatus(title, l1, l2, vu, "---", holdClick ? "REL" : "REC");
+    }
+  }
+
+  voiceClip.totalChunks = chunkIdx;
+  voiceClip.receivedChunks = chunkIdx;
+  uint32_t durMs = voiceClip.durationMs();
+  voiceClip.valid = (chunkIdx >= 7); // >= ~336 ms
+
+  if (!voiceClip.valid) {
+    Log.println("⚠️ [VOICE REC] Too short (<0.35s), cancelled");
+    splash("TOO SHORT", "Hold longer to talk", 1200);
+    return false;
+  }
+  Log.printf("🎙️ [VOICE REC] Captured %.2fs (%u chunks, %lu bytes ADPCM)\n",
+             durMs / 1000.0f, chunkIdx, (unsigned long)voiceClip.totalBytes());
+  return true;
+}
+
+bool transmitVoiceClip(uint8_t target) {
+  if (!voiceClip.valid || voiceClip.totalChunks == 0) return false;
+  if (!loraOk) {
+    Console.println("ERR:LoRa radio not detected (check SX1278 wiring and power)");
+    splash("LORA MISSING", "Cannot send voice");
+    return false;
+  }
+
+  uint16_t sid = nextMsgId();
+  voiceClip.sessionId = sid;
+  voiceClip.originNode = myNodeId;
+  voiceClip.targetNode = target;
+  markVoiceSeen(myNodeId, sid);
+
+  VoiceInitPacket initPkt;
+  memcpy(initPkt.magic, "FVI\x01", 4);
+  initPkt.originNode = myNodeId;
+  initPkt.targetNode = target;
+  initPkt.sessionId = sid;
+  initPkt.totalChunks = voiceClip.totalChunks;
+  initPkt.sampleRate = VOICE_SAMPLE_RATE;
+  initPkt.bwKhz = (uint16_t)(VOICE_LORA_BW / 1000.0);
+  initPkt.sf = VOICE_LORA_SF;
+  initPkt.cr = VOICE_LORA_CR;
+
+  char name[9], l1[22], l2[22];
+  nodeName(target, name, sizeof(name));
+  snprintf(l1, sizeof(l1), "To %s (%.1fs)", target == 0 ? "ALL" : name, voiceClip.durationMs() / 1000.0f);
+  snprintf(l2, sizeof(l2), "Sending %u pkts...", voiceClip.totalChunks);
+  drawVoiceStatus("SENDING VOICE", l1, l2, 0, "---", "---");
+
+  // 1. Announce on standard mesh channel (SF10 / 125 kHz)
+  setLoraMeshMode();
+  LoRa.beginPacket();
+  LoRa.write((const uint8_t *)&initPkt, sizeof(initPkt));
+  LoRa.endPacket();
+
+  // Give receiving ESP32 walkies time to switch to fast voice mode
+  delay(120);
+
+  // 2. Blast compressed chunks at fast voice SF/BW
+  setLoraVoiceMode(initPkt.sf, initPkt.bwKhz, initPkt.cr);
+
+  VoiceDataPacket dpkt;
+  memcpy(dpkt.magic, "FVD\x01", 4);
+  dpkt.originNode = myNodeId;
+  dpkt.targetNode = target;
+  dpkt.sessionId = sid;
+  dpkt.reserved = 0;
+
+  for (uint16_t c = 0; c < voiceClip.totalChunks; c++) {
+    const VoiceChunkMeta &m = voiceClip.meta[c];
+    dpkt.chunkIdx = c;
+    dpkt.payloadLen = m.len;
+    dpkt.adpcmPredictor = m.predictor;
+    dpkt.adpcmStepIndex = m.stepIndex;
+    memset(dpkt.data, 0, VOICE_CHUNK_BYTES);
+    memcpy(dpkt.data, &voiceClip.data[c * VOICE_CHUNK_BYTES], m.len);
+
+    LoRa.beginPacket();
+    LoRa.write((const uint8_t *)&dpkt, sizeof(dpkt));
+    LoRa.endPacket();
+
+    if ((c % 8) == 7 || c + 1 == voiceClip.totalChunks) {
+      uint8_t pct = (uint8_t)(((uint32_t)(c + 1) * 100UL) / voiceClip.totalChunks);
+      snprintf(l2, sizeof(l2), "Pkt %u / %u", c + 1, voiceClip.totalChunks);
+      drawVoiceStatus("SENDING VOICE", l1, l2, pct, "---", "---");
+    }
+    delay(6);
+  }
+
+  // 3. Send end-of-burst marker twice so receivers return to mesh mode immediately
+  VoiceEndPacket epkt;
+  memcpy(epkt.magic, "FVE\x01", 4);
+  epkt.originNode = myNodeId;
+  epkt.targetNode = target;
+  epkt.sessionId = sid;
+  for (uint8_t i = 0; i < 2; i++) {
+    LoRa.beginPacket();
+    LoRa.write((const uint8_t *)&epkt, sizeof(epkt));
+    LoRa.endPacket();
+    delay(12);
+  }
+
+  setLoraMeshMode();
+
+  // Roger beep on speaker
+  voiceAudio.playTone(1800, 40);
+  voiceAudio.playTone(2300, 55);
+
+  Log.printf("🚀 [VOICE TX] Sent %.2fs (%u chunks) to #%u\n",
+             voiceClip.durationMs() / 1000.0f, voiceClip.totalChunks, target);
+  Console.printf("OK:VOICE-SENT node=%u chunks=%u dur_ms=%lu\n",
+                 target, voiceClip.totalChunks, (unsigned long)voiceClip.durationMs());
+  splash("VOICE SENT!", l1, 1200);
+  return true;
+}
+
+void handleVoiceInitPacket(const VoiceInitPacket &hdr, int rssi, float snr) {
+  if (hdr.originNode == myNodeId) return;
+  if (hdr.targetNode != 0 && hdr.targetNode != myNodeId) return;
+  if (hdr.totalChunks == 0 || hdr.totalChunks > VOICE_MAX_CHUNKS) return;
+  if (hdr.sf < 6 || hdr.sf > 12) return;
+  if (hdr.bwKhz != 125 && hdr.bwKhz != 250 && hdr.bwKhz != 500) return;
+  if (voiceSeen(hdr.originNode, hdr.sessionId)) return;
+  markVoiceSeen(hdr.originNode, hdr.sessionId);
+
+  // Switch SX1278 to fast voice channel right away before updating OLED
+  setLoraVoiceMode(hdr.sf, hdr.bwKhz, hdr.cr);
+  LoRa.receive();
+
+  voiceClip.clear();
+  voiceClip.originNode = hdr.originNode;
+  voiceClip.targetNode = hdr.targetNode;
+  voiceClip.sessionId = hdr.sessionId;
+  voiceClip.totalChunks = hdr.totalChunks;
+  voiceClip.sampleRate = hdr.sampleRate ? hdr.sampleRate : VOICE_SAMPLE_RATE;
+  voiceClip.rssi = rssi;
+
+  char name[9], l1[22], l2[22];
+  nodeName(hdr.originNode, name, sizeof(name));
+  snprintf(l1, sizeof(l1), "From %s (%ddB)", name, rssi);
+  snprintf(l2, sizeof(l2), "0 / %u pkts", hdr.totalChunks);
+  drawVoiceStatus("INCOMING VOICE", l1, l2, 0, "Stop", "---");
+
+  unsigned long rxStart = millis();
+  unsigned long lastPktAt = rxStart;
+  unsigned long lastOledAt = rxStart;
+  uint8_t rxBuf[sizeof(VoiceDataPacket) + 8];
+
+  while (true) {
+    int psz = LoRa.parsePacket();
+    if (psz > 0) {
+      int toRead = psz < (int)sizeof(rxBuf) ? psz : (int)sizeof(rxBuf);
+      LoRa.readBytes(rxBuf, toRead);
+      while (LoRa.available()) LoRa.read();
+
+      if (psz == (int)sizeof(VoiceDataPacket) && memcmp(rxBuf, "FVD\x01", 4) == 0) {
+        const VoiceDataPacket *dp = (const VoiceDataPacket *)rxBuf;
+        if (dp->originNode == hdr.originNode && dp->sessionId == hdr.sessionId &&
+            dp->chunkIdx < hdr.totalChunks && dp->payloadLen <= VOICE_CHUNK_BYTES) {
+          VoiceChunkMeta &m = voiceClip.meta[dp->chunkIdx];
+          if (!m.received) {
+            m.received = 1;
+            voiceClip.receivedChunks++;
+          }
+          m.predictor = dp->adpcmPredictor;
+          m.stepIndex = dp->adpcmStepIndex <= 88 ? dp->adpcmStepIndex : 0;
+          m.len = dp->payloadLen;
+          memcpy(&voiceClip.data[dp->chunkIdx * VOICE_CHUNK_BYTES], dp->data, dp->payloadLen);
+          lastPktAt = millis();
+
+          if (voiceClip.receivedChunks >= hdr.totalChunks) break;
+          if (millis() - lastOledAt >= 180) {
+            lastOledAt = millis();
+            uint8_t pct = (uint8_t)(((uint32_t)voiceClip.receivedChunks * 100UL) / hdr.totalChunks);
+            snprintf(l2, sizeof(l2), "%u / %u pkts", voiceClip.receivedChunks, hdr.totalChunks);
+            drawVoiceStatus("INCOMING VOICE", l1, l2, pct, "Stop", "---");
+          }
+        }
+      } else if (psz == (int)sizeof(VoiceEndPacket) && memcmp(rxBuf, "FVE\x01", 4) == 0) {
+        const VoiceEndPacket *ep = (const VoiceEndPacket *)rxBuf;
+        if (ep->originNode == hdr.originNode && ep->sessionId == hdr.sessionId) break;
+      }
+      LoRa.receive();
+    }
+
+    if (digitalRead(BTN_SELECT_PIN) == LOW) {
+      btnSelect.pressed = false;
+      btnSelect.longFired = false;
+      btnSelect.stuck = true;
+      btnSelect.last = LOW;
+      break; // user cancelled
+    }
+    unsigned long now = millis();
+    if (voiceClip.receivedChunks == 0 && now - rxStart > 1600) break;
+    if (voiceClip.receivedChunks > 0 && now - lastPktAt > 900) break;
+    if (now - rxStart > 12000) break;
+    delay(2);
+  }
+
+  // Always restore mesh channel immediately
+  setLoraMeshMode();
+
+  if (voiceClip.receivedChunks == 0) {
+    Log.printf("⚠️ [VOICE RX] Timed out waiting for chunks from #%u (RSSI=%d SNR=%.1f)\n", hdr.originNode, rssi, snr);
+    needRedraw = true;
+    return;
+  }
+
+  voiceClip.valid = true;
+  uint32_t durMs = voiceClip.durationMs();
+  Log.printf("🎙️ [VOICE RX] From #%u to %s | %.2fs (%u/%u chunks) | RSSI=%d SNR=%.1f\n",
+             hdr.originNode, hdr.targetNode == myNodeId ? "me" : "all", durMs / 1000.0f,
+             voiceClip.receivedChunks, voiceClip.totalChunks, rssi, snr);
+  Console.printf("RX:VOICE node=%u rssi=%d dur_ms=%lu chunks=%u/%u\n",
+                 hdr.originNode, rssi, (unsigned long)durMs, voiceClip.receivedChunks, voiceClip.totalChunks);
+  saveVoiceSummaryToInbox(hdr.originNode, hdr.targetNode, rssi, durMs, voiceClip.receivedChunks, voiceClip.totalChunks);
+
+#if VOICE_AUTO_PLAY
+  if (voiceReady) {
+    voiceAudio.playTone(1100, 45);
+    voiceAudio.playTone(1600, 55);
+    snprintf(l2, sizeof(l2), "%.1fs (%u/%u)", durMs / 1000.0f, voiceClip.receivedChunks, voiceClip.totalChunks);
+    drawVoiceStatus("PLAYING VOICE", l1, l2, 100, "---", "---");
+    voiceAudio.playClip(voiceClip);
+    voiceAudio.playTone(1400, 30);
+  }
+#endif
+  needRedraw = true;
+}
+
+void runVoiceLoopbackTest(uint32_t ms) {
+  if (recordVoiceClip(ms, false, false, myNodeId)) {
+    delay(150);
+    playLastVoiceClip();
+  }
+}
+#endif // VOICE_ENABLED
 
 void onSelect() {
   beep(1800, 30);
   switch (screen) {
     case SCR_HOME: screen = SCR_MENU; menuIdx = 0; break;
-    case SCR_MENU: menuIdx = (menuIdx + 1) % 5; break;
+    case SCR_MENU: menuIdx = (menuIdx + 1) % 8; break;
+    case SCR_VOICE_PTT: screen = SCR_HOME; break;
     case SCR_QUICK_SMS: presetIdx = (presetIdx + 1) % PRESET_COUNT; break;
     case SCR_INBOX: if (inboxCount) inboxIdx = (inboxIdx + 1) % inboxCount; break;
     case SCR_TARGET: targetSelIdx = (targetSelIdx + 1) % TARGET_COUNT; break;
@@ -882,13 +1330,22 @@ void onClick() {
     case SCR_HOME: screen = SCR_QUICK_SMS; presetIdx = 0; break;
     case SCR_MENU:
       switch (menuIdx) {
-        case 0: screen = SCR_QUICK_SMS; presetIdx = 0; break;
-        case 1: screen = SCR_INBOX; inboxIdx = 0; unreadCount = 0; break;
-        case 2: screen = SCR_SOS_CONFIRM; break;
-        case 3: screen = SCR_TARGET; targetSelIdx = targetIdx; break;
+        case 0: screen = SCR_VOICE_PTT; break;
+        case 1: screen = SCR_QUICK_SMS; presetIdx = 0; break;
+        case 2: screen = SCR_INBOX; inboxIdx = 0; unreadCount = 0; break;
+#if VOICE_ENABLED
+        case 3: playLastVoiceClip(); return;
+        case 4: runVoiceLoopbackTest(2500); return;
+#else
+        case 3:
+        case 4: splash("VOICE OFF", "Enable in config.h"); return;
+#endif
+        case 5: screen = SCR_SOS_CONFIRM; break;
+        case 6: screen = SCR_TARGET; targetSelIdx = targetIdx; break;
         default: screen = SCR_HOME; break;
       }
       break;
+    case SCR_VOICE_PTT: break; // handled directly by press-and-hold in loop()
     case SCR_QUICK_SMS:
       if (presetIdx == PRESET_COUNT - 1) { screen = SCR_HOME; break; }
       sendWalkieMessage(PRESETS[presetIdx], 0, PKT_TYPE_TEXT, TARGETS[targetIdx]);
@@ -925,6 +1382,14 @@ void printHelp() {
   Console.println(" /inbox          list received messages");
   Console.println(" /ping           heartbeat to target");
   Console.println(" /status         one-line status (for apps)");
+#if VOICE_ENABLED
+  Console.println(" /voice [sec]    record & send voice clip (1..5s)");
+  Console.println(" /voicetest [s]  local mic -> speaker loopback test");
+  Console.println(" /replay         replay last voice clip on speaker");
+  Console.println(" /tone           play speaker test chime");
+  Console.println(" /vol <0..100>   set speaker volume %");
+  Console.println(" /micgain <1-16> set mic digital gain");
+#endif
   Console.println(" /pair           allow a new phone to pair (also: hold SELECT 3 s)");
   Console.println(" /unpair         forget all paired phones");
   Console.println(" /ble            Bluetooth + radio state (for troubleshooting)");
@@ -1126,6 +1591,39 @@ void handleSerialLine(char *s) {
     Console.printf("STATUS node=%u batt=%u unread=%u inbox=%u target=%u last=%s last_to=%u ble=%u lora=%u\n", myNodeId,
                    readBatteryMv(), unreadCount, inboxCount, TARGETS[targetIdx], st[lastSendStatus], lastSendTarget,
                    bleConnected ? 1 : 0, loraOk ? 1 : 0);
+#if VOICE_ENABLED
+  } else if (!strncasecmp(s, "/voice", 6) && (s[6] == '\0' || s[6] == ' ')) {
+    int sec = s[6] ? atoi(s + 7) : 3;
+    if (sec < 1) sec = 3;
+    if (sec > VOICE_MAX_SECONDS) sec = VOICE_MAX_SECONDS;
+    if (recordVoiceClip((uint32_t)sec * 1000UL, false, false, TARGETS[targetIdx])) {
+      transmitVoiceClip(TARGETS[targetIdx]);
+    }
+    needRedraw = true;
+  } else if (!strncasecmp(s, "/voicetest", 10) && (s[10] == '\0' || s[10] == ' ')) {
+    int sec = s[10] ? atoi(s + 11) : 2;
+    if (sec < 1) sec = 2;
+    if (sec > VOICE_MAX_SECONDS) sec = VOICE_MAX_SECONDS;
+    runVoiceLoopbackTest((uint32_t)sec * 1000UL);
+    needRedraw = true;
+  } else if (!strcasecmp(s, "/replay")) {
+    playLastVoiceClip();
+  } else if (!strcasecmp(s, "/tone")) {
+    if (voiceReady) {
+      voiceAudio.playTone(880, 120);
+      voiceAudio.playTone(1320, 150);
+      Console.println("OK:Speaker tone played");
+    } else Console.println("ERR:Voice hardware not ready");
+  } else if (!strncasecmp(s, "/vol ", 5)) {
+    int v = atoi(s + 5);
+    voiceAudio.setVolume((uint8_t)constrain(v, 0, 100));
+    Console.printf("OK:Volume %u%%\n", voiceAudio.getVolume());
+    needRedraw = true;
+  } else if (!strncasecmp(s, "/micgain ", 9)) {
+    int g = atoi(s + 9);
+    voiceAudio.setMicGain((uint8_t)constrain(g, 1, 16));
+    Console.printf("OK:Mic gain %u\n", voiceAudio.getMicGain());
+#endif
   } else if (!strcasecmp(s, "/ping")) sendWalkieMessage("PING HEARTBEAT", 0, PKT_TYPE_HEARTBEAT, TARGETS[targetIdx]);
   else if (!strncasecmp(s, "/sos", 4)) {
     char *t = s + 4;
@@ -1329,10 +1827,11 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.printf("\n[BOOT] FlapMain ESP32 walkie v" FLAP_FW_VERSION " #%u starting (type /help, Serial Monitor at 115200)\n", WALKIE_NODE_ID);
-  pinMode(STATUS_LED_PIN, OUTPUT);
-  digitalWrite(STATUS_LED_PIN, LOW);
   btnSelect.begin(BTN_SELECT_PIN, 3000, "SELECT"); // hold 3 s: open the Bluetooth pairing window
   btnClick.begin(BTN_CLICK_PIN, 1500, "CLICK");     // hold 1.5 s: SOS
+#if defined(BTN_PTT_PIN) && BTN_PTT_PIN >= 0
+  btnPtt.begin(BTN_PTT_PIN, 5000, "PTT");
+#endif
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
 
@@ -1360,7 +1859,19 @@ void setup() {
   setupBle();
 #endif
 
-  beep(2000, 60);
+#if VOICE_ENABLED
+  voiceClip.clear();
+  voiceReady = voiceAudio.begin();
+  Log.printf("%s [VOICE] INMP441 (SCK=%d WS=%d SD=%d) + MAX98357A (BCLK=%d LRC=%d DIN=%d)\n",
+             voiceReady ? "✅" : "⚠️",
+             MIC_I2S_SCK_PIN, MIC_I2S_WS_PIN, MIC_I2S_SD_PIN,
+             SPK_I2S_BCLK_PIN, SPK_I2S_LRC_PIN, SPK_I2S_DIN_PIN);
+  if (voiceReady) {
+    voiceAudio.playTone(1046, 50);
+    voiceAudio.playTone(1568, 70);
+  }
+#endif
+
   printHelp();
   needRedraw = true;
 }
@@ -1393,11 +1904,53 @@ void loop() {
   }
 
   ButtonEvent s = btnSelect.update();
-  ButtonEvent c = btnClick.update();
   if (s == BTN_SHORT) onSelect();
   if (s == BTN_LONG) openPairingWindow();
-  if (c == BTN_SHORT) onClick();
-  if (c == BTN_LONG) { Log.println("🚨 [BUTTON] long press -> SOS"); triggerSos(); }
+
+#if VOICE_ENABLED && defined(BTN_PTT_PIN) && BTN_PTT_PIN >= 0
+  if (!btnPtt.stuck && digitalRead(BTN_PTT_PIN) == LOW) {
+    delay(35);
+    if (digitalRead(BTN_PTT_PIN) == LOW) {
+      if (recordVoiceClip(0, false, true, TARGETS[targetIdx])) {
+        transmitVoiceClip(TARGETS[targetIdx]);
+      }
+      btnPtt.pressed = false;
+      btnPtt.longFired = false;
+      btnPtt.stuck = (digitalRead(BTN_PTT_PIN) == LOW);
+      btnPtt.last = btnPtt.stuck ? LOW : HIGH;
+      needRedraw = true;
+    }
+  } else {
+    btnPtt.update();
+  }
+#endif
+
+#if VOICE_ENABLED
+  if (screen == SCR_VOICE_PTT) {
+    // On the Voice PTT screen, holding [C] records voice instead of triggering SOS.
+    if (!btnClick.stuck && digitalRead(BTN_CLICK_PIN) == LOW) {
+      delay(35);
+      if (digitalRead(BTN_CLICK_PIN) == LOW) {
+        if (recordVoiceClip(0, true, false, TARGETS[targetIdx])) {
+          transmitVoiceClip(TARGETS[targetIdx]);
+        }
+        btnClick.pressed = false;
+        btnClick.longFired = false;
+        btnClick.stuck = (digitalRead(BTN_CLICK_PIN) == LOW);
+        btnClick.last = btnClick.stuck ? LOW : HIGH;
+        needRedraw = true;
+      }
+    } else if (btnClick.stuck && digitalRead(BTN_CLICK_PIN) == HIGH) {
+      btnClick.stuck = false;
+      btnClick.last = HIGH;
+    }
+  } else
+#endif
+  {
+    ButtonEvent c = btnClick.update();
+    if (c == BTN_SHORT) onClick();
+    if (c == BTN_LONG) { Log.println("🚨 [BUTTON] long press -> SOS"); triggerSos(); }
+  }
 
   checkPendingAck();
   pollSerial();

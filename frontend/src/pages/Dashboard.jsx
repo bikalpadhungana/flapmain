@@ -10,6 +10,7 @@ import io from 'socket.io-client';
 
 const DEVICE_COLORS = {
   card_reader: '#6366f1', nfc_reader: '#6366f1', rfid: '#6366f1',
+  dynamic_stand: '#2563eb',
   weight_scale_v1: '#10b981', weight_scale: '#10b981',
   weather_station: '#f59e0b', temperature: '#f59e0b',
   relay: '#ef4444', actuator: '#ef4444',

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   Plus, Database, Cpu, Check, Copy, RefreshCw, Trash2, Search,
   Activity, Edit2, Download, CloudSun, Camera, Scale, Radio,
-  ArrowRight, Wifi, WifiOff, AlertTriangle, ChevronRight, Settings
+  ArrowRight, Wifi, WifiOff, AlertTriangle, ChevronRight, Settings, MonitorSmartphone
 } from 'lucide-react';
 import { API_BASE_URL } from '../config';
 import Modal from '../components/Modal';
@@ -63,6 +63,19 @@ const HARDWARE_THEMES = [
     monitorPath: '/sos-alert',
     monitorLabel: 'Open SOS & LoRa Mesh',
     emptyMsg: 'No gateway devices registered.',
+  },
+  {
+    key: 'stands',
+    label: 'Dynamic Stands',
+    icon: MonitorSmartphone,
+    color: '#2563eb',
+    colorBg: '#eff6ff',
+    colorBorder: 'rgba(37,99,235,0.2)',
+    description: 'ESP32 counter & table signs (1.8" SPI & 3.5" TFT)',
+    deviceTypes: ['dynamic_stand'],
+    monitorPath: '/dynamic-stands',
+    monitorLabel: 'Open Dynamic Stands',
+    emptyMsg: 'No dynamic stands registered. Add a stand to configure its 1.8" or 3.5" display.',
   },
   {
     key: 'schemas',
@@ -348,6 +361,10 @@ function Devices() {
   const [newDevice, setNewDevice] = useState({ device_id: '', name: '', device_type: '', location: '', category: 'Physical', status: 'Active', ip_address: '', min_usage: '', node_id: '', latitude: '', longitude: '' });
   const [deviceError, setDeviceError] = useState('');
   const [createdConfig, setCreatedConfig] = useState(null);
+  const [configVariant, setConfigVariant] = useState(0);
+  // The file shown / copied / saved (weather stations have an ESP32 and a Nano version)
+  const shownConfig = createdConfig?.configVariants?.[configVariant]
+    || (createdConfig ? { filename: `config_${createdConfig.device_id}.h`, text: createdConfig.configHeader } : null);
   const [copied, setCopied] = useState(false);
   const [confirmModal, setConfirmModal] = useState({ isOpen: false, deviceId: null, action: null });
 
@@ -497,12 +514,32 @@ function Devices() {
 
       if (!editingDevice) {
         let configHeader = '';
+        let configVariants = null;
         if (newDevice.device_type === 'weather_station_v1') {
-          configHeader = `/*\n * FlapMain Arduino Nano AWS LoRa Station Configuration (config.h)\n * Deploy this file to: hardwarecode/lora_mesh/nano_aws_node/config.h\n */\n#ifndef AWS_CONFIG_H\n#define AWS_CONFIG_H\n\n#define AWS_NODE_ID        ${Number(newDevice.node_id) || 1}      // Unique LoRa Mesh Origin Node (1..255)\n#define FLAPMAIN_DEVICE_ID "${newDevice.device_id}"\n#define FLAPMAIN_DEVICE_KEY "${data.apiKey}"\n#define TELEMETRY_INTERVAL 5000\n#define LORA_FREQ_CONFIG   433E6\n\n#endif // AWS_CONFIG_H\n`;
+          // Two station builds: the ESP32 station (Wi-Fi host + gateway + OTA) needs Wi-Fi and
+          // the server; the Arduino Nano station is LoRa-only.
+          const nodeId = Number(newDevice.node_id) || 1;
+          const esp32 = `/*\n * FlapMain ESP32 Weather Station (secrets.h) for ${newDevice.device_id}\n * Save as: hardwarecode/lora_mesh/esp32_aws_node/secrets.h (git-ignored)\n * Fill in the Wi-Fi details. With Wi-Fi the station uploads its own readings,\n * forwards other LoRa stations and walkies (gateway), and gets OTA updates.\n */\n#ifndef ESP32_AWS_SECRETS_H\n#define ESP32_AWS_SECRETS_H\n\n#define AWS_NODE_ID         ${nodeId}      // LoRa node ID (1..255), same as in the dashboard\n#define WIFI_SSID           "Your_WiFi_SSID"\n#define WIFI_PASSWORD       "Your_WiFi_Password"\n#define FLAPMAIN_SERVER     "${API_BASE_URL}"\n#define FLAPMAIN_DEVICE_ID  "${newDevice.device_id}"\n#define FLAPMAIN_DEVICE_KEY "${data.apiKey}"\n#define TELEMETRY_INTERVAL  5000\n#define LORA_FREQ_CONFIG    433E6\n\n#endif // ESP32_AWS_SECRETS_H\n`;
+          const nano = `/*\n * FlapMain Arduino Nano AWS LoRa Station (config.h) for ${newDevice.device_id}\n * The Nano has no Wi-Fi: only AWS_NODE_ID matters on the board; a gateway\n * (ESP gateway or an ESP32 station) forwards its readings to FlapMain.\n * Set AWS_NODE_ID in: hardwarecode/lora_mesh/nano_aws_node/config.h\n */\n#define AWS_NODE_ID        ${nodeId}      // Unique LoRa Mesh Origin Node (1..255)\n#define TELEMETRY_INTERVAL 5000\n#define LORA_FREQ_CONFIG   433E6\n`;
+          configVariants = [
+            { label: 'ESP32 station', filename: 'secrets.h', text: esp32, hint: 'Save as secrets.h next to esp32_aws_node.ino and fill in the Wi-Fi details. It contains the secret DEVICE_KEY.' },
+            { label: 'Arduino Nano station', filename: `config_${newDevice.device_id}.h`, text: nano, hint: 'The Nano has no Wi-Fi: copy AWS_NODE_ID into nano_aws_node/config.h. A gateway forwards its readings.' },
+          ];
+          configHeader = esp32;
+        } else if (newDevice.device_type === 'dynamic_stand') {
+          const serverBase = API_BASE_URL.replace(/\/api\/?$/, '');
+          const stand18 = `// FlapMain Dynamic Stand 1.8" (ST7735 SPI) — save as hardwarecode/flap_dynamic_stand/config.h\n#pragma once\n\n#define WIFI_SSID           "Your_WiFi_SSID"\n#define WIFI_PASSWORD       "Your_WiFi_Password"\n\n#define FLAPMAIN_SERVER     "${serverBase}"\n#define FLAPMAIN_DEVICE_ID  "${newDevice.device_id}"\n#define FLAPMAIN_DEVICE_KEY "${data.apiKey}"\n`;
+          const stand35 = `// FlapMain Dynamic Stand 3.5" (8-bit Parallel Shield) — save as hardwarecode/flap_dynamic_stand_3.5/config.h\n#pragma once\n\n#define WIFI_SSID           "Your_WiFi_SSID"\n#define WIFI_PASSWORD       "Your_WiFi_Password"\n\n#define FLAPMAIN_SERVER     "${serverBase}"\n#define FLAPMAIN_DEVICE_ID  "${newDevice.device_id}"\n#define FLAPMAIN_DEVICE_KEY "${data.apiKey}"\n`;
+          configVariants = [
+            { label: '3.5" Stand (TFT Shield)', filename: 'config.h', text: stand35, hint: 'Save as hardwarecode/flap_dynamic_stand_3.5/config.h and fill in your Wi-Fi credentials. It contains this stand\'s secret DEVICE_KEY.' },
+            { label: '1.8" Stand (ST7735)', filename: 'config.h', text: stand18, hint: 'Save as hardwarecode/flap_dynamic_stand/config.h and fill in your Wi-Fi credentials. It contains this stand\'s secret DEVICE_KEY.' },
+          ];
+          configHeader = stand35;
         } else {
           configHeader = `// --- FlapMain Arduino Hardware Config (config.h) ---\n#define WIFI_SSID "Your_WiFi_SSID"\n#define WIFI_PASSWORD "Your_WiFi_Password"\n\n#define FLAPMAIN_SERVER "${API_BASE_URL}"\n#define FLAPMAIN_DEVICE_ID "${newDevice.device_id}"\n#define FLAPMAIN_DEVICE_KEY "${data.apiKey}"\n`;
         }
-        setCreatedConfig({ ...newDevice, apiKey: data.apiKey, configHeader });
+        setCreatedConfig({ ...newDevice, apiKey: data.apiKey, configHeader, configVariants });
+        setConfigVariant(0);
       } else {
         setIsDeviceModalOpen(false);
       }
@@ -515,11 +552,11 @@ function Devices() {
   const handleDeleteDeviceClick = (deviceId) => setConfirmModal({ isOpen: true, deviceId, action: 'delete' });
   const handleActivateDeviceClick = (deviceId, e) => { e?.stopPropagation(); setConfirmModal({ isOpen: true, deviceId, action: 'activate' }); };
   const handleDownloadConfig = () => {
-    if (!createdConfig) return;
-    const blob = new Blob([createdConfig.configHeader], { type: 'text/plain' });
+    if (!shownConfig) return;
+    const blob = new Blob([shownConfig.text], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = url; link.download = `config_${createdConfig.device_id}.h`;
+    link.href = url; link.download = shownConfig.filename;
     document.body.appendChild(link); link.click();
     document.body.removeChild(link); URL.revokeObjectURL(url);
   };
@@ -891,18 +928,33 @@ function Devices() {
                 <Cpu size={18} /> Device Registered: {createdConfig.device_id}
               </h4>
               <div className="flex gap-2">
-                <button onClick={() => { navigator.clipboard.writeText(createdConfig.configHeader); setCopied(true); setTimeout(() => setCopied(false), 2500); }} className="btn btn-secondary btn-sm">
+                <button onClick={() => { navigator.clipboard.writeText(shownConfig.text); setCopied(true); setTimeout(() => setCopied(false), 2500); }} className="btn btn-secondary btn-sm">
                   {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
                   <span className={copied ? 'text-success' : ''}>{copied ? 'Copied!' : 'Copy Config'}</span>
                 </button>
                 <button onClick={handleDownloadConfig} className="btn btn-primary btn-sm">
-                  <Download size={14} /> Save config.h
+                  <Download size={14} /> Save {shownConfig.filename.startsWith('secrets') ? 'secrets.h' : 'config.h'}
                 </button>
               </div>
             </div>
-            <p className="text-sm text-muted m-0">Save this Arduino config to your project. It contains the secret <strong>DEVICE_KEY</strong>.</p>
+            {createdConfig.configVariants && (
+              <div className="flex gap-2" role="tablist">
+                {createdConfig.configVariants.map((v, i) => (
+                  <button key={v.label} type="button" role="tab" aria-selected={configVariant === i}
+                    onClick={() => setConfigVariant(i)}
+                    className={`btn btn-sm ${configVariant === i ? 'btn-primary' : 'btn-secondary'}`}>
+                    {v.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <p className="text-sm text-muted m-0">
+              {shownConfig?.hint
+                ? shownConfig.hint
+                : <>Save this Arduino config to your project. It contains the secret <strong>DEVICE_KEY</strong>.</>}
+            </p>
             <div className="premium-code-block glow-border">
-              <pre style={{ margin: 0, overflowX: 'auto', background: 'transparent', padding: 0, border: 'none', color: 'inherit' }}>{createdConfig.configHeader}</pre>
+              <pre style={{ margin: 0, overflowX: 'auto', background: 'transparent', padding: 0, border: 'none', color: 'inherit' }}>{shownConfig.text}</pre>
             </div>
           </div>
         ) : (

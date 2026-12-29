@@ -114,10 +114,20 @@ const timeAgo = (d) => {
   return new Date(d).toLocaleString();
 };
 
-// ─── Preview: mirrors renderContent() in the firmware on a 160x128 canvas ─────────
+// ─── Preview: mirrors renderContent() in flap_dynamic_stand (1.8") & flap_dynamic_stand_3.5 (3.5") ───
 const W = 160, H = 128, SCALE = 2;
 // [css font, line height, ascent]: FreeSansBold12pt, FreeSansBold9pt, built-in 6x8
 const MSG_FONTS = [['bold 16px Arial, Helvetica, sans-serif', 22, 17], ['bold 12px Arial, Helvetica, sans-serif', 17, 13], ['8px monospace', 10, 8]];
+
+// 3.5" (480x320 / 320x480) font table mirroring MESSAGE_FONTS in flap_dynamic_stand_3.5.ino
+const MSG_FONTS_35 = [
+  ['bold 32px Arial, Helvetica, sans-serif', 46, 34],
+  ['bold 24px Arial, Helvetica, sans-serif', 36, 26],
+  ['bold 16px Arial, Helvetica, sans-serif', 26, 19],
+  ['bold 12px Arial, Helvetica, sans-serif', 20, 14],
+  ['13px Arial, Helvetica, sans-serif', 16, 12],
+  ['8px monospace', 10, 8],
+];
 
 function wrap(ctx, text, maxW, maxLines) {
   const lines = [];
@@ -230,17 +240,178 @@ function drawQrPortrait(ctx, c, t) {
   }
 }
 
-function StandPreview({ content, logos }) {
+function drawWidgets35(ctx, c, x, y, w, lines, color, center = true) {
+  if (!lines) return;
+  const clock = (c.widgets || []).includes('clock'), date = (c.widgets || []).includes('date');
+  const now = nepalNow(), d = w >= 96 ? now.long : now.short;
+  const rows = lines === 2 ? [now.clock, d] : [[clock && now.clock, date && d].filter(Boolean).join('  ')];
+  ctx.font = MSG_FONTS_35[4][0]; ctx.fillStyle = color;
+  rows.forEach((r, i) => ctx.fillText(r, center ? x + (w - ctx.measureText(r).width) / 2 : x + w - ctx.measureText(r).width, y + i * 18 + 13));
+}
+
+function drawFontText(ctx, text, x, y, w, maxLines, color, fontSpec, center = true) {
+  if (!text || maxLines < 1) return y;
+  const [font, lh, asc] = fontSpec;
+  ctx.font = font;
+  const lines = (wrap(ctx, text, w, 99) || []).slice(0, maxLines);
+  ctx.fillStyle = color;
+  lines.forEach((l, i) => ctx.fillText(l, center ? x + (w - ctx.measureText(l).width) / 2 : x, y + i * lh + asc));
+  return y + lines.length * lh;
+}
+
+function drawTitle35(ctx, title, x, y, w, h, color) {
+  const titleFonts = [MSG_FONTS_35[1], MSG_FONTS_35[2], MSG_FONTS_35[3], MSG_FONTS_35[4]];
+  for (const [font, lh, asc] of titleFonts) {
+    ctx.font = font;
+    if (ctx.measureText(title).width <= w && lh <= h + 4) {
+      ctx.fillStyle = color;
+      ctx.fillText(title, x + (w - ctx.measureText(title).width) / 2, y + (h - lh) / 2 + asc);
+      return;
+    }
+  }
+  drawFontText(ctx, title, x, y + (h - 16) / 2, w, 1, color, MSG_FONTS_35[4]);
+}
+
+function drawQrSide35(ctx, c, t, logos) {
+  const W35 = 480, H35 = 320;
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W35, H35);
+  const n = qrModules(c.qr), qrW = n * Math.max(2, Math.min(Math.floor((H35 - 16) / n), Math.floor((W35 - 28 - 156) / n)));
+  drawQrPlaceholder(ctx, c.qr, 12, (H35 - qrW) / 2, qrW, 0);
+  const colX = 12 + qrW + 12, colW = W35 - colX - 10;
+  let y = 12;
+  if (c.show_logo && colW >= 48) {
+    const [, lh] = fitLogo35(logos, Math.min(colW, 96), 72);
+    if (drawBrandLogo35(ctx, logos, colX, y, colW, lh)) y += lh + 10;
+  }
+  ctx.fillStyle = t.header; ctx.fillRect(colX, y, colW, 3); y += 10;
+  if (c.title) { y = drawFontText(ctx, c.title, colX, y, colW, 3, titleOnWhite(t), MSG_FONTS_35[2]); y += 8; }
+  const clock = (c.widgets || []).includes('clock'), date = (c.widgets || []).includes('date');
+  const wLines = (!clock && !date) ? 0 : (clock && date && colW < 146 ? 2 : 1);
+  const footerH = c.footer ? 36 : 0;
+  const bottomY = H35 - 10 - wLines * 18;
+  const msgAvail = bottomY - footerH - y - 4;
+  const msgF = msgAvail >= 60 ? MSG_FONTS_35[3] : MSG_FONTS_35[4];
+  drawFontText(ctx, c.message, colX, y, colW, Math.max(0, Math.floor(msgAvail / msgF[1])), '#181c18', msgF);
+  if (c.footer) drawFontText(ctx, c.footer, colX, bottomY - footerH + 2, colW, 2, '#686868', MSG_FONTS_35[4]);
+  drawWidgets35(ctx, c, colX, bottomY, colW, wLines, titleOnWhite(t));
+}
+
+function drawQrPortrait35(ctx, c, t) {
+  const PW = 320, PH = 480, need = (qrModules(c.qr) + 2) * 2;
+  let headerH = c.title ? 52 : 0;
+  const clock = (c.widgets || []).includes('clock'), date = (c.widgets || []).includes('date');
+  let wLines = (clock || date) ? 1 : 0;
+  const msgF = MSG_FONTS_35[3], ftrF = MSG_FONTS_35[4];
+  let msgLines = c.message ? 3 : 0;
+  let ftrLines = c.footer ? 1 : 0;
+  const calcH = () => (msgLines ? msgLines * msgF[1] + 6 : 0) + (wLines ? 22 : 0) + (ftrLines ? ftrF[1] + 4 : 0) + 12;
+  let textH = calcH();
+  while (msgLines > 0 && headerH + need + textH > PH) { msgLines--; textH = calcH(); }
+  if (headerH + need + textH > PH) { ftrLines = 0; wLines = 0; textH = 0; }
+  if (headerH + need > PH) headerH = 0;
+  const qrH = PH - headerH - textH;
+  ctx.fillStyle = t.bg; ctx.fillRect(0, 0, PW, PH);
+  if (headerH) { ctx.fillStyle = t.header; ctx.fillRect(0, 0, PW, headerH); drawTitle35(ctx, c.title, 10, 0, PW - 20, headerH, t.headerText); }
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, headerH, PW, qrH);
+  const size = Math.min(PW - 8, qrH - 8);
+  drawQrPlaceholder(ctx, c.qr, (PW - size) / 2, headerH + (qrH - size) / 2, size, 1);
+  if (textH > 0) {
+    let y = headerH + qrH + 8;
+    if (msgLines > 0) { y = drawFontText(ctx, c.message, 10, y, PW - 20, msgLines, t.text, msgF); y += 4; }
+    if (wLines > 0) { drawWidgets35(ctx, c, 10, y, PW - 20, 1, t.text); y += 22; }
+    if (ftrLines > 0) drawFontText(ctx, c.footer, 10, y, PW - 20, ftrLines, t.muted, ftrF);
+  }
+}
+
+function fitLogo35(logos, boxW, boxH) {
+  const lw = logos.biz ? logos.biz.w : 40, lh = logos.biz ? logos.biz.h : 40;
+  let w = boxW, h = Math.floor((lh * boxW) / lw);
+  if (h > boxH) { h = boxH; w = Math.floor((lw * boxH) / lh); }
+  return [w, h];
+}
+
+function drawBrandLogo35(ctx, logos, x, y, boxW, boxH) {
+  const [w, h] = fitLogo35(logos, boxW, boxH);
+  if (w < 4 || h < 4) return 0;
+  const ox = x + (boxW - w) / 2, oy = y + (boxH - h) / 2;
+  ctx.imageSmoothingEnabled = false;
+  if (logos.biz) ctx.drawImage(logos.biz.canvas, 0, 0, logos.biz.w, logos.biz.h, ox, oy, w, h);
+  else if (logos.flap) ctx.drawImage(logos.flap, 120, 112, 800, 800, ox, oy, w, h);
+  ctx.imageSmoothingEnabled = true;
+  return h;
+}
+
+function StandPreview({ content, logos, size = '1.8' }) {
+  const is35 = size === '3.5';
   const ref = useRef(null);
   useEffect(() => {
     const ctx = ref.current?.getContext('2d');
     if (!ctx) return;
     const t = THEMES[content.theme] || THEMES.brand;
     const clean = (s) => (s || '').replace(/[^\x20-\x7E\n]/g, '?');
+    const c = { ...content, title: clean(content.title), message: clean(content.message), footer: clean(content.footer) };
+
+    if (is35) {
+      const W35 = 480, H35 = 320;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.textBaseline = 'alphabetic';
+      if (content.qr && content.layout === 'qr_portrait') return drawQrPortrait35(ctx, c, t);
+      if (content.qr && (content.layout === 'qr_side' || content.qr.length > QR_INLINE_MAX)) return drawQrSide35(ctx, c, t, logos);
+      ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W35, H35);
+      let top = 0, bottom = H35;
+      if (c.title) {
+        ctx.fillStyle = t.header; ctx.fillRect(0, 0, W35, 52);
+        drawTitle35(ctx, c.title, 12, 0, W35 - 28, 52, t.headerText);
+        top = 52;
+      }
+      const wl = (content.widgets || []).length > 0;
+      if (c.footer || wl) {
+        bottom = H35 - 34;
+        ctx.fillStyle = t.muted; ctx.fillRect(14, bottom, W35 - 28, 2);
+        const both = (content.widgets || []).length === 2;
+        const ww = wl ? (both ? 156 : content.widgets[0] === 'date' ? 104 : 52) : 0;
+        if (c.footer) {
+          ctx.font = MSG_FONTS_35[4][0]; ctx.fillStyle = t.muted;
+          const maxW = W35 - 28 - (ww ? ww + 12 : 0);
+          let s = c.footer; while (ctx.measureText(s).width > maxW && s.length > 1) s = s.slice(0, -1);
+          ctx.fillText(s, ww ? 14 : (W35 - ctx.measureText(s).width) / 2, bottom + 22);
+        }
+        if (wl && c.footer) drawWidgets35(ctx, content, W35 - 14 - ww, bottom + 8, ww, 1, t.muted, false);
+        else if (wl) drawWidgets35(ctx, content, 14, bottom + 8, W35 - 28, 1, t.muted);
+      }
+      const bodyY = top + 10, bodyH = bottom - bodyY - 10;
+      let textX = 14, textW = W35 - 28;
+      if (content.qr) {
+        const qSize = Math.min(bodyH, 210), qx = W35 - qSize - 12;
+        drawQrPlaceholder(ctx, content.qr, qx, bodyY + (bodyH - qSize) / 2, qSize);
+        textW = qx - textX - 10;
+      } else if (content.show_logo) {
+        const [lw] = fitLogo35(logos, 112, Math.min(bodyH, 112));
+        drawBrandLogo35(ctx, logos, 14, bodyY, lw, bodyH);
+        textX = 14 + lw + 14; textW = W35 - textX - 14;
+      }
+      if (c.message) {
+        for (let fi = 0; fi < MSG_FONTS_35.length; fi++) {
+          const [font, lh, asc] = MSG_FONTS_35[fi];
+          ctx.font = font;
+          const maxLines = Math.min(16, Math.floor(bodyH / lh));
+          if (maxLines < 1) continue;
+          let lines = wrap(ctx, c.message, textW, maxLines);
+          if (!lines && fi < MSG_FONTS_35.length - 1) continue;
+          lines = lines || wrap(ctx, c.message, textW, 99).slice(0, maxLines);
+          const y0 = bodyY + (bodyH - lines.length * lh) / 2;
+          ctx.fillStyle = t.text;
+          lines.forEach((l, i) => ctx.fillText(l, textX + (textW - ctx.measureText(l).width) / 2, y0 + i * lh + asc));
+          break;
+        }
+      }
+      return;
+    }
+
     ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.textBaseline = 'alphabetic';
-    const c = { ...content, title: clean(content.title), message: clean(content.message), footer: clean(content.footer) };
     if (content.qr && content.layout === 'qr_portrait') return drawQrPortrait(ctx, c, t);
     if (content.qr && (content.layout === 'qr_side' || content.qr.length > QR_INLINE_MAX)) return drawQrSide(ctx, c, t, logos);
     ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W, H);
@@ -292,16 +463,19 @@ function StandPreview({ content, logos }) {
         break;
       }
     }
-  }, [content, logos]);
+  }, [content, logos, is35]);
   const portrait = content.qr && content.layout === 'qr_portrait';
-  const cw = portrait ? 128 : W, ch = portrait ? 160 : H;
+  const cw = is35 ? (portrait ? 320 : 480) : (portrait ? 128 : W);
+  const ch = is35 ? (portrait ? 480 : 320) : (portrait ? 160 : H);
+  const scale = is35 ? (portrait ? 0.72 : 0.8) : SCALE;
+  const dw = Math.round(cw * scale), dh = Math.round(ch * scale);
   return (
     <div style={{ display: 'inline-block', padding: 10, background: '#1f2937', borderRadius: 12, boxShadow: '0 4px 14px rgba(0,0,0,0.25)' }}>
       <canvas
         ref={ref}
-        width={cw * SCALE}
-        height={ch * SCALE}
-        style={{ display: 'block', width: cw * SCALE, height: ch * SCALE, maxWidth: '100%', borderRadius: 2, filter: `brightness(${0.45 + (content.brightness || 100) * 0.0055})` }}
+        width={is35 ? cw : cw * SCALE}
+        height={is35 ? ch : ch * SCALE}
+        style={{ display: 'block', width: dw, height: dh, maxWidth: '100%', borderRadius: 2, filter: `brightness(${0.45 + (content.brightness || 100) * 0.0055})` }}
       />
     </div>
   );
@@ -319,6 +493,7 @@ export default function DynamicStands() {
   const [logo, setLogo] = useState(null);
   const [bizLogo, setBizLogo] = useState(null);
   const [logoBusy, setLogoBusy] = useState(false);
+  const [previewSize, setPreviewSize] = useState('1.8');
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -395,6 +570,7 @@ export default function DynamicStands() {
   // Load the stand's saved content into the editor when another stand is picked
   useEffect(() => {
     setDraft(current ? { ...current.content } : null);
+    if (current) setPreviewSize(current.board === 'flap_dynamic_stand_3.5' ? '3.5' : '1.8');
     setMsg(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, current?.device_id]);
@@ -462,7 +638,7 @@ export default function DynamicStands() {
       {loading ? <div className="text-muted text-sm">Loading…</div> : stands.length === 0 ? (
         <div className="card card-body text-muted text-sm" style={{ borderStyle: 'dashed' }}>
           No stands yet. Add one on <b>Hardware &amp; Devices</b> with device type <code>dynamic_stand</code>, activate it,
-          then flash <code>hardwarecode/flap_dynamic_stand</code> with its device ID and key.
+          then flash <code>hardwarecode/flap_dynamic_stand</code> (1.8") or <code>hardwarecode/flap_dynamic_stand_3.5</code> (3.5") with its device ID and key.
         </div>
       ) : (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, alignItems: 'flex-start' }}>
@@ -477,6 +653,11 @@ export default function DynamicStands() {
                 <div className="flex items-center gap-2">
                   <MonitorSmartphone size={16} />
                   <span className="font-semibold text-main">{s.name}</span>
+                  {s.board && (
+                    <span className="text-xs" style={{ padding: '1px 6px', borderRadius: 99, background: s.board === 'flap_dynamic_stand_3.5' ? '#eff6ff' : 'var(--bg-app)', color: s.board === 'flap_dynamic_stand_3.5' ? '#2563eb' : 'var(--text-muted)', fontWeight: 600 }}>
+                      {s.board === 'flap_dynamic_stand_3.5' ? '3.5"' : '1.8"'}
+                    </span>
+                  )}
                   {s.online && <Wifi size={13} style={{ color: 'var(--status-success)', marginLeft: 'auto' }} />}
                 </div>
                 <div className="text-xs text-muted">{s.location || s.device_id}</div>
@@ -489,9 +670,16 @@ export default function DynamicStands() {
           {current && draft && (
             <div className="card card-body flex flex-col gap-4" style={{ flex: '3 1 420px', minWidth: 0 }}>
               <div className="flex justify-between items-center gap-2" style={{ flexWrap: 'wrap' }}>
-                <h3 className="font-semibold text-main m-0">{current.name}</h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-semibold text-main m-0">{current.name}</h3>
+                  {current.board && (
+                    <span className="text-xs" style={{ padding: '2px 8px', borderRadius: 99, background: current.board === 'flap_dynamic_stand_3.5' ? '#eff6ff' : 'var(--bg-app)', color: current.board === 'flap_dynamic_stand_3.5' ? '#2563eb' : 'var(--text-muted)', fontWeight: 600 }}>
+                      {current.board === 'flap_dynamic_stand_3.5' ? '3.5" TFT (480×320)' : '1.8" TFT (160×128)'}
+                    </span>
+                  )}
+                </div>
                 <span className="text-xs text-muted">
-                  Version {current.version}{current.updated_by ? ` · by ${current.updated_by}` : ''}{current.updated_at ? ` · ${timeAgo(current.updated_at)}` : ''}
+                  Version {current.version}{current.firmware ? ` · fw ${current.firmware}` : ''}{current.updated_by ? ` · by ${current.updated_by}` : ''}{current.updated_at ? ` · ${timeAgo(current.updated_at)}` : ''}
                 </span>
               </div>
 
@@ -557,12 +745,28 @@ export default function DynamicStands() {
                   <div className="flex flex-col gap-1">
                     <label className="text-sm text-muted">Brightness: {draft.brightness}%</label>
                     <input type="range" min={10} max={100} step={5} value={draft.brightness} onChange={(e) => set('brightness', Number(e.target.value))} />
+                    <span className="text-xs text-muted">1.8" stand dims via PWM; 3.5" parallel shield has fixed backlight.</span>
                   </div>
                 </div>
 
                 <div className="flex flex-col gap-2 items-center" style={{ flex: '0 0 auto' }}>
-                  <StandPreview content={draft} logos={{ flap: logo, biz: bizLogo }} />
-                  <span className="text-xs text-muted">Preview{draft.qr ? ' · the real QR code is drawn by the stand' : ''}</span>
+                  <div className="flex gap-1" role="tablist" aria-label="Preview screen size">
+                    {[{ id: '3.5', label: '3.5" (480×320)' }, { id: '1.8', label: '1.8" (160×128)' }].map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={previewSize === m.id}
+                        onClick={() => setPreviewSize(m.id)}
+                        className={`btn btn-sm ${previewSize === m.id ? 'btn-primary' : 'btn-secondary'}`}
+                        style={{ padding: '3px 10px', fontSize: '0.72rem' }}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                  <StandPreview content={draft} logos={{ flap: logo, biz: bizLogo }} size={previewSize} />
+                  <span className="text-xs text-muted">Preview ({previewSize}"){draft.qr ? ' · the real QR code is drawn by the stand' : ''}</span>
                 </div>
               </div>
 
