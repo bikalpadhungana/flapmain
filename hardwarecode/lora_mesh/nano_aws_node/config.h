@@ -15,7 +15,7 @@
 //   3 = Kalupada Dada Kathmandu        -> Device ID: flap-flap-aws-003-node
 //   4 = Chandragiri Hill Kathmandu     -> Device ID: flap-flap-aws-004-node
 #ifndef AWS_NODE_ID
-  #define AWS_NODE_ID        0x01                          // Unique Node ID on LoRa Mesh (1..255)
+  #define AWS_NODE_ID        0x002                          // Unique Node ID on LoRa Mesh (1..255)
 #endif
 
 #ifndef FLAPMAIN_DEVICE_ID

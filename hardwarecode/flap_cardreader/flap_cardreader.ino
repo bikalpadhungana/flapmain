@@ -1,7 +1,7 @@
 /*
  * FlapMain IoT — NFC Card Reader Terminal
  * Single Standalone File for ESP8266 / NodeMCU + RC522 + OLED SH1106
- * Local System Server: http://192.168.1.69:5051
+ * Server: https://main.esainnovation.com (local: http://<backend-ip>:5003)
  */
 
 #include <SPI.h>
@@ -14,12 +14,20 @@
 #include <U8g2lib.h>
 
 // ===================== CONFIGURATION =====================
-#define FLAPMAIN_SERVER     "http://main.esainnovation.com:5003"
-#define FLAPMAIN_DEVICE_ID  "flap-card-w0f5"
-#define FLAPMAIN_DEVICE_KEY "flap_dev_dd27a6d26219108b50b8c5704fc94ef641da51089b13289a"
+#define FLAPMAIN_SERVER "https://main.esainnovation.com"
+#define FLAPMAIN_DEVICE_ID "flap-nfc-9fwe"
+#define FLAPMAIN_DEVICE_KEY "flap_dev_d3cf5e73613bf6fc49667ade797301cd7799b6cfa92a7339"
 
-const char* WIFI_SSID       = "flap_2.4";
-const char* WIFI_PASS       = "CLB43A84C2";
+// ---- Firmware version & OTA updates from the dashboard (Firmware page) ----
+// Bump FLAP_FW_VERSION for every build you upload, or the device sees no update.
+#ifndef FLAP_FW_VERSION
+#define FLAP_FW_VERSION "1.0.0"
+#endif
+#define FLAP_OTA_BOARD "flap_cardreader"
+#include "flap_ota.h"
+
+const char* WIFI_SSID       = "NTFiber-GfG4";
+const char* WIFI_PASS       = "VcK2E4ep";
 
 const char* DEVICE_ID       = FLAPMAIN_DEVICE_ID;
 const char* API_KEY         = FLAPMAIN_DEVICE_KEY;
@@ -43,6 +51,18 @@ MFRC522 mfrc522(SS_PIN, RST_PIN);
 const unsigned long COOLDOWN_MS = 3000;
 unsigned long lastSendTime = 0;
 String lastUid = "";
+
+// Phone-as-Flap-card types. They must be declared before the first function: the
+// Arduino IDE puts its generated function prototypes there, and
+// "PhoneResult readFlapPhone(PhoneTap&)" fails if these types come later.
+enum PhoneResult { PHONE_OK, PHONE_NOT_FLAP, PHONE_COMM_ERROR };
+
+struct PhoneTap {
+  String pid;
+  String challenge; // 32 hex chars
+  uint32_t ctr;
+  String mac;       // 32 hex chars
+};
 
 // ===================== DISPLAY HELPERS =====================
 int cx(const char* t)    { return max(0, (128 - (int)u8g2.getStrWidth(t)) / 2); }
@@ -351,6 +371,9 @@ void setup() {
   }
 
   showReadyScreen();
+
+  // OTA: checks the server every 10 min for firmware deployed from the dashboard
+  FlapOta::begin(FLAPMAIN_SERVER, FLAPMAIN_DEVICE_ID, FLAPMAIN_DEVICE_KEY);
 }
 
 // ===================== PHONE AS FLAP CARD =====================
@@ -360,15 +383,7 @@ void setup() {
 // answer { pid, challenge, ctr, mac } as "phone_auth". The Flap server checks the signature
 // and that the counter only goes up, so a copied or recorded tap can't be used again.
 
-enum PhoneResult { PHONE_OK, PHONE_NOT_FLAP, PHONE_COMM_ERROR };
-
-struct PhoneTap {
-  String pid;
-  String challenge; // 32 hex chars
-  uint32_t ctr;
-  String mac;       // 32 hex chars
-};
-
+// (PhoneResult / PhoneTap are declared near the top of the file.)
 static byte isoBlockNum = 0; // ISO 14443-4 block number, toggles 0/1
 
 String toHex(const byte* b, byte n) {
@@ -496,6 +511,7 @@ bool looksLikePhone() { return mfrc522.uid.size == 4 && mfrc522.uid.uidByte[0] =
 
 // ===================== LOOP =====================
 void loop() {
+  FlapOta::loop(); // OTA update check (does nothing until one is due)
   // Reconnect WiFi if dropped
   if (WiFi.status() != WL_CONNECTED) {
     WiFi.reconnect();
