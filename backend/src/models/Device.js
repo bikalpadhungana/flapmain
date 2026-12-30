@@ -133,6 +133,18 @@ const DeviceSchema = new mongoose.Schema(
         alpha: { type: Buffer, default: null },
         updated_at: { type: Date, default: null },
       },
+      // Promo video / GIF (3.5" stand): FMJ1 (Flap MJPEG) binary cached in LittleFS
+      media: {
+        id: { type: String, default: '' },
+        type: { type: String, default: '' },        // 'fmj1'
+        w: { type: Number, default: 0 },
+        h: { type: Number, default: 0 },
+        fps: { type: Number, default: 0 },
+        frames: { type: Number, default: 0 },
+        bytes: { type: Number, default: 0 },
+        data: { type: Buffer, default: null, select: false },
+        updated_at: { type: Date, default: null },
+      },
     },
     // Colour card readers (device_type "nfc_reader", flap_cardreader_tft 1.3.0+): idle / result
     // screen set by the business (dashboard / Flap partner key)

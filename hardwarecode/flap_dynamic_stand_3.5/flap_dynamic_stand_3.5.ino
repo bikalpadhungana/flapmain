@@ -42,6 +42,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <ArduinoJson.h>
 #if __has_include(<esp_arduino_version.h>)
 #include <esp_arduino_version.h>
@@ -64,7 +65,7 @@
 #endif
 
 #ifndef FLAP_FW_VERSION
-#define FLAP_FW_VERSION "1.0.0"
+#define FLAP_FW_VERSION "1.1.0"
 #endif
 #define FLAP_OTA_BOARD "flap_dynamic_stand_3.5"
 #include "flap_ota.h"
@@ -88,6 +89,29 @@ uint8_t bizLogoA[BIZ_LOGO_MAX * BIZ_LOGO_MAX];
 int bizLogoW = 0, bizLogoH = 0;
 bool bizLogoHasAlpha = false;
 String bizLogoId = "";
+
+// Promo video / GIF (FMJ1 MJPEG) cached in LittleFS
+struct __attribute__((packed)) FmjHeader {
+  char magic[4]; // {'F', 'M', 'J', '1'}
+  uint16_t w;
+  uint16_t h;
+  uint16_t fps;
+  uint16_t frames;
+};
+static_assert(sizeof(FmjHeader) == 12, "FmjHeader size");
+
+const char* MEDIA_PATH = "/media.fmj";
+bool littleFsOk = false;
+String bizMediaId = "";
+File mediaFile;
+bool mediaPlaying = false;
+int mediaX = 0, mediaY = 0;
+float mediaScale = 1.0f;
+uint16_t mediaTotalFrames = 0, mediaCurFrame = 0;
+uint32_t mediaFrameIntervalMs = 125;
+unsigned long mediaNextFrameAt = 0;
+uint8_t* mediaFrameBuf = nullptr;
+size_t mediaFrameCap = 0;
 
 // Clock / date widgets: drawn into one area of the current screen, redrawn every minute
 struct WidgetArea { bool on; int x, y, w, lines; uint16_t bg, color; bool center; };
@@ -500,8 +524,14 @@ void showQrError() {
   drawWrappedFontText("QR text too long", 20, H() / 2 - 14, W() - 40, 2, 0xF800, MESSAGE_FONTS[2]);
 }
 
+// Forward declaration for renderContent()
+void stopMediaPlayback();
+bool startMediaPlayback(int boxX, int boxY, int boxW, int boxH);
+void serviceMedia();
+
 // ===================== RENDER THE CONTENT =====================
 void renderContent() {
+  stopMediaPlayback();
 #if ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument doc;
 #else
@@ -525,6 +555,64 @@ void renderContent() {
     if (name == "date") widgetDate = true;
   }
   widgetArea.on = false;
+
+  // Promo Video / GIF layouts (3.5" stand)
+  if ((layout == "media_full" || layout == "media_qr") && bizMediaId.length() && littleFsOk && LittleFS.exists(MEDIA_PATH)) {
+    if (layout == "media_full" || !qrText.length()) {
+      tft.setRotation(TFT_ROTATION);
+      tft.fillScreen(0x0000);
+      dotBg = 0x0000;
+      if (startMediaPlayback(0, 0, W(), H())) {
+        serviceMedia();
+        return;
+      }
+    } else {
+      tft.setRotation(TFT_ROTATION);
+      tft.fillScreen(t.bg);
+      dotBg = title.length() ? t.header : t.bg;
+      int top = 0, bottom = H();
+      if (title.length()) {
+        const int hdrH = 46;
+        tft.fillRect(0, 0, W(), hdrH, t.header);
+        drawTitleText(title, 12, 0, W() - 28, hdrH, t.headerText);
+        top = hdrH;
+      }
+      bool widgets = widgetClock || widgetDate;
+      if (footer.length() || widgets) {
+        bottom = H() - 30;
+        tft.fillRect(10, bottom, W() - 20, 2, t.muted);
+        int ww = widgets ? ((widgetClock && widgetDate) ? 156 : (widgetDate ? 104 : 52)) : 0;
+        if (footer.length()) {
+          tft.setFont(&fonts::Font2);
+          tft.setTextSize(1);
+          tft.setTextColor(t.muted);
+          int maxW = W() - 20 - (ww ? ww + 10 : 0);
+          String s = footer;
+          while (tft.textWidth(s) > maxW && s.length() > 1) s.remove(s.length() - 1);
+          int fx = ww ? 10 : (W() - tft.textWidth(s)) / 2;
+          tft.setCursor(fx, bottom + 7);
+          tft.print(s);
+          tft.setFont(nullptr);
+        }
+        if (widgets) {
+          if (footer.length()) setWidgetArea(W() - 10 - ww, bottom + 6, ww, 1, t.bg, t.muted, false);
+          else setWidgetArea(10, bottom + 6, W() - 20, 1, t.bg, t.muted, true);
+          drawWidgets();
+        }
+      }
+      int bodyY = top + 8, bodyH = bottom - bodyY - 8;
+      int rx = 268, rw = W() - rx - 10;
+      int msgH = message.length() ? 42 : 0;
+      int qBox = min(rw, bodyH - msgH - 4);
+      tft.fillRect(rx, bodyY, rw, qBox + msgH + 4, 0xFFFF);
+      if (encodeQr(qrText, 10)) drawEncodedQr(rx + (rw - qBox) / 2, bodyY + 2, qBox, 2);
+      if (message.length()) drawWrappedFontText(message, rx + 4, bodyY + qBox + 4, rw - 8, 2, 0x18E3, MESSAGE_FONTS[4]);
+      if (startMediaPlayback(10, bodyY, 248, bodyH)) {
+        serviceMedia();
+        return;
+      }
+    }
+  }
 
   if (qrText.length() && layout == "qr_portrait") {
     if (!renderQrPortrait(t, title, message, footer, qrText)) showQrError();
@@ -680,6 +768,157 @@ bool fetchLogo(const String& wantId) {
   return true;
 }
 
+// ---- Promo video / GIF (FMJ1 MJPEG) download & LittleFS playback ----
+void stopMediaPlayback() {
+  mediaPlaying = false;
+  if (mediaFile) mediaFile.close();
+}
+
+void clearMedia() {
+  stopMediaPlayback();
+  bizMediaId = "";
+  prefs.remove("media_id");
+  if (littleFsOk && LittleFS.exists(MEDIA_PATH)) LittleFS.remove(MEDIA_PATH);
+}
+
+bool fetchMedia(const String& wantId) {
+  if (!littleFsOk) { Serial.println("[STAND] LittleFS unavailable; skipping media download"); return false; }
+  stopMediaPlayback();
+  WiFiClientSecure secure;
+  WiFiClient plain;
+  HTTPClient http;
+  String url = apiUrl("/v1/stands/media?device_id=" + String(FLAPMAIN_DEVICE_ID));
+  bool ok = url.startsWith("https") ? (secure.setInsecure(), http.begin(secure, url)) : http.begin(plain, url);
+  if (!ok) return false;
+  const char* keys[] = { "X-Media-Id", "X-Media-Type" };
+  http.collectHeaders(keys, 2);
+  http.addHeader("X-Device-Key", FLAPMAIN_DEVICE_KEY);
+  http.setTimeout(15000);
+  int code = http.GET();
+  if (code == 404) { http.end(); clearMedia(); return true; }
+  if (code != 200) { Serial.printf("[STAND] Media download failed: HTTP %d\n", code); http.end(); return false; }
+
+  int want = http.getSize();
+  String id = http.header("X-Media-Id");
+  File tmp = LittleFS.open("/media.tmp", "w");
+  if (!tmp) { Serial.println("[STAND] Could not open /media.tmp"); http.end(); return false; }
+
+  static uint8_t ioBuf[2048];
+  WiFiClient* stream = http.getStreamPtr();
+  int got = 0;
+  unsigned long lastData = millis();
+  while ((want <= 0 || got < want) && (http.connected() || stream->available() > 0)) {
+    int a = stream->available();
+    if (a > 0) {
+      int n = stream->readBytes(ioBuf, min((size_t)a, sizeof(ioBuf)));
+      if (n > 0) {
+        if ((int)tmp.write(ioBuf, n) != n) {
+          Serial.println("[STAND] LittleFS write error (partition full?)");
+          tmp.close(); LittleFS.remove("/media.tmp"); http.end();
+          return false;
+        }
+        got += n;
+        lastData = millis();
+      }
+    } else {
+      if (millis() - lastData > 8000) break;
+      delay(1);
+    }
+  }
+  tmp.close();
+  http.end();
+
+  if (got <= (int)sizeof(FmjHeader) || (want > 0 && got != want)) {
+    Serial.printf("[STAND] Media download incomplete (%d/%d)\n", got, want);
+    LittleFS.remove("/media.tmp");
+    return false;
+  }
+
+  File chk = LittleFS.open("/media.tmp", "r");
+  FmjHeader hdr;
+  bool hdrOk = chk && chk.read((uint8_t*)&hdr, sizeof(hdr)) == sizeof(hdr) &&
+               memcmp(hdr.magic, "FMJ1", 4) == 0 && hdr.w >= 16 && hdr.h >= 16 && hdr.frames >= 1;
+  if (chk) chk.close();
+  if (!hdrOk) {
+    Serial.println("[STAND] Downloaded media has invalid FMJ1 header");
+    LittleFS.remove("/media.tmp");
+    return false;
+  }
+
+  LittleFS.remove(MEDIA_PATH);
+  LittleFS.rename("/media.tmp", MEDIA_PATH);
+  bizMediaId = id.length() ? id : wantId;
+  prefs.putString("media_id", bizMediaId);
+  Serial.printf("[STAND] Media %s (%ux%u @ %u fps, %u frames, %d bytes) saved\n",
+                bizMediaId.c_str(), hdr.w, hdr.h, hdr.fps, hdr.frames, got);
+  return true;
+}
+
+bool startMediaPlayback(int boxX, int boxY, int boxW, int boxH) {
+  stopMediaPlayback();
+  if (!littleFsOk || !LittleFS.exists(MEDIA_PATH)) return false;
+  mediaFile = LittleFS.open(MEDIA_PATH, "r");
+  if (!mediaFile) return false;
+  FmjHeader hdr;
+  if (mediaFile.read((uint8_t*)&hdr, sizeof(hdr)) != sizeof(hdr) ||
+      memcmp(hdr.magic, "FMJ1", 4) != 0 || hdr.w == 0 || hdr.h == 0 || hdr.frames == 0) {
+    mediaFile.close();
+    return false;
+  }
+  if (!mediaFrameBuf) {
+    mediaFrameCap = 32768;
+    mediaFrameBuf = (uint8_t*)malloc(mediaFrameCap);
+    if (!mediaFrameBuf) { mediaFile.close(); return false; }
+  }
+  float s = min((float)boxW / (float)hdr.w, (float)boxH / (float)hdr.h);
+  mediaScale = s;
+  mediaX = boxX + (boxW - (int)roundf(hdr.w * s)) / 2;
+  mediaY = boxY + (boxH - (int)roundf(hdr.h * s)) / 2;
+  uint16_t fps = constrain((int)hdr.fps, 1, 20);
+  mediaFrameIntervalMs = 1000UL / fps;
+  mediaTotalFrames = hdr.frames;
+  mediaCurFrame = 0;
+  mediaNextFrameAt = 0;
+  mediaPlaying = true;
+  return true;
+}
+
+void serviceMedia() {
+  if (!mediaPlaying || !mediaFile) return;
+  unsigned long now = millis();
+  if ((long)(now - mediaNextFrameAt) < 0) return;
+  mediaNextFrameAt = now + mediaFrameIntervalMs;
+
+  if (mediaCurFrame >= mediaTotalFrames) {
+    mediaFile.seek(sizeof(FmjHeader));
+    mediaCurFrame = 0;
+  }
+  uint32_t frameLen = 0;
+  if (mediaFile.read((uint8_t*)&frameLen, 4) != 4 || frameLen < 4 || frameLen > 49152) {
+    mediaFile.seek(sizeof(FmjHeader));
+    mediaCurFrame = 0;
+    return;
+  }
+  if (frameLen > mediaFrameCap) {
+    uint8_t* grown = (uint8_t*)realloc(mediaFrameBuf, frameLen);
+    if (!grown) { stopMediaPlayback(); return; }
+    mediaFrameBuf = grown;
+    mediaFrameCap = frameLen;
+  }
+  if (mediaFile.read(mediaFrameBuf, frameLen) != frameLen) {
+    mediaFile.seek(sizeof(FmjHeader));
+    mediaCurFrame = 0;
+    return;
+  }
+  if (fabsf(mediaScale - 1.0f) < 0.01f) {
+    tft.drawJpg(mediaFrameBuf, frameLen, mediaX, mediaY);
+  } else {
+    tft.drawJpg(mediaFrameBuf, frameLen, mediaX, mediaY, 0, 0, 0, 0, mediaScale, mediaScale);
+  }
+  if (offlineShown) drawOfflineDot(true, dotBg);
+  mediaCurFrame++;
+}
+
 void pollServer() {
   WiFiClientSecure secure;
   WiFiClient plain;
@@ -730,6 +969,14 @@ void pollServer() {
   }
   logoFails = 0;
 
+  String mediaId = doc["content"]["media_id"] | "";
+  static int mediaFails = 0;
+  if (mediaId != bizMediaId) {
+    if (!mediaId.length()) clearMedia();
+    else if (!fetchMedia(mediaId) && ++mediaFails < 3) return;
+  }
+  mediaFails = 0;
+
   String content;
   serializeJson(doc["content"], content);
   long version = doc["version"] | 0L;
@@ -754,8 +1001,11 @@ void setup() {
   setDisplayBrightness(100);
 
   // Last content from flash: shown immediately, even without Wi-Fi
+  littleFsOk = LittleFS.begin(true);
   prefs.begin("stand", false);
   loadCachedLogo();
+  bizMediaId = prefs.getString("media_id", "");
+  if (!littleFsOk || (bizMediaId.length() && !LittleFS.exists(MEDIA_PATH))) bizMediaId = "";
   contentJson = prefs.getString("content", "");
   shownVersion = contentJson.length() ? prefs.getLong("version", 0) : 0;
   if (shownVersion > 0) {
@@ -773,6 +1023,8 @@ void setup() {
 }
 
 void loop() {
+  serviceMedia();
+
   if (WiFi.status() == WL_CONNECTED) {
     static bool announced = false;
     if (!announced) {
@@ -803,5 +1055,5 @@ void loop() {
     drawOfflineDot(true, dotBg);
     offlineShown = true;
   }
-  delay(20);
+  delay(mediaPlaying ? 2 : 20);
 }

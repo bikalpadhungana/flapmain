@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { io } from 'socket.io-client';
-import { MonitorSmartphone, RefreshCw, Wifi, WifiOff, Send, CheckCircle2, Clock, ImagePlus, Trash2 } from 'lucide-react';
+import { MonitorSmartphone, RefreshCw, Wifi, WifiOff, Send, CheckCircle2, Clock, ImagePlus, Trash2, Film } from 'lucide-react';
 import { API_BASE_URL, authHeaders, socketOptions } from '../config';
+import { encodeMediaToFmj, decodeFmjForPreview } from '../utils/standMedia';
 
 const API = `${API_BASE_URL}/v1/stands`;
 
@@ -20,6 +21,8 @@ const LAYOUTS = {
   standard: 'Standard (title, message, small QR)',
   qr_side: 'Payment: big QR + side panel (landscape)',
   qr_portrait: 'Payment standee: big QR (portrait, stand upright)',
+  media_full: 'Promo Video / GIF: fullscreen (3.5")',
+  media_qr: 'Promo Video / GIF + Payment QR (3.5")',
 };
 const NON_ASCII = /[^\x20-\x7E\n]/;
 const LOGO_MAX = 48; // business logo: up to 48x48, RGB565 + alpha (stand firmware 1.3.0+)
@@ -341,9 +344,30 @@ function drawBrandLogo35(ctx, logos, x, y, boxW, boxH) {
   return h;
 }
 
-function StandPreview({ content, logos, size = '1.8' }) {
+function drawMediaFrameInBox(ctx, img, bx, by, bw, bh) {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(bx, by, bw, bh);
+  if (!img || !img.complete || !img.naturalWidth) return;
+  const s = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+  const dw = Math.round(img.naturalWidth * s);
+  const dh = Math.round(img.naturalHeight * s);
+  ctx.drawImage(img, bx + Math.floor((bw - dw) / 2), by + Math.floor((bh - dh) / 2), dw, dh);
+}
+
+function StandPreview({ content, logos, media, size = '1.8' }) {
   const is35 = size === '3.5';
   const ref = useRef(null);
+  const [frameIdx, setFrameIdx] = useState(0);
+  const mediaActive = is35 && (content.layout === 'media_full' || content.layout === 'media_qr') && media?.images?.length > 0;
+
+  useEffect(() => {
+    setFrameIdx(0);
+    if (!mediaActive || media.images.length <= 1) return undefined;
+    const ms = Math.max(50, Math.round(1000 / (media.fps || 8)));
+    const id = setInterval(() => setFrameIdx((n) => (n + 1) % media.images.length), ms);
+    return () => clearInterval(id);
+  }, [mediaActive, media]);
+
   useEffect(() => {
     const ctx = ref.current?.getContext('2d');
     if (!ctx) return;
@@ -356,6 +380,53 @@ function StandPreview({ content, logos, size = '1.8' }) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.imageSmoothingEnabled = true;
       ctx.textBaseline = 'alphabetic';
+
+      if (content.layout === 'media_full' && media?.images?.length) {
+        drawMediaFrameInBox(ctx, media.images[frameIdx % media.images.length], 0, 0, W35, H35);
+        return;
+      }
+      if (content.layout === 'media_qr' && media?.images?.length) {
+        if (!content.qr) {
+          drawMediaFrameInBox(ctx, media.images[frameIdx % media.images.length], 0, 0, W35, H35);
+          return;
+        }
+        ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W35, H35);
+        let top = 0, bottom = H35;
+        if (c.title) {
+          ctx.fillStyle = t.header; ctx.fillRect(0, 0, W35, 46);
+          drawTitle35(ctx, c.title, 12, 0, W35 - 28, 46, t.headerText);
+          top = 46;
+        }
+        const wl = (content.widgets || []).length > 0;
+        if (c.footer || wl) {
+          bottom = H35 - 30;
+          ctx.fillStyle = t.muted; ctx.fillRect(10, bottom, W35 - 20, 2);
+          const both = (content.widgets || []).length === 2;
+          const ww = wl ? (both ? 156 : content.widgets[0] === 'date' ? 104 : 52) : 0;
+          if (c.footer) {
+            ctx.font = MSG_FONTS_35[4][0]; ctx.fillStyle = t.muted;
+            const maxW = W35 - 20 - (ww ? ww + 10 : 0);
+            let s = c.footer; while (ctx.measureText(s).width > maxW && s.length > 1) s = s.slice(0, -1);
+            ctx.fillText(s, ww ? 10 : (W35 - ctx.measureText(s).width) / 2, bottom + 20);
+          }
+          if (wl && c.footer) drawWidgets35(ctx, content, W35 - 10 - ww, bottom + 6, ww, 1, t.muted, false);
+          else if (wl) drawWidgets35(ctx, content, 10, bottom + 6, W35 - 20, 1, t.muted);
+        }
+        const bodyY = top + 8, bodyH = bottom - bodyY - 8;
+        // Left side: looping video/GIF
+        const vidW = 248, vidH = Math.min(bodyH, Math.round((vidW * (media.h || 160)) / (media.w || 240)));
+        const vidY = bodyY + Math.floor((bodyH - vidH) / 2);
+        drawMediaFrameInBox(ctx, media.images[frameIdx % media.images.length], 10, vidY, vidW, vidH);
+        // Right side: QR card + short message
+        const rx = 268, rw = W35 - rx - 10;
+        const msgH = c.message ? 42 : 0;
+        const qBox = Math.min(rw, bodyH - msgH - 4);
+        ctx.fillStyle = '#fff'; ctx.fillRect(rx, bodyY, rw, qBox + msgH + 4);
+        drawQrPlaceholder(ctx, content.qr, rx + Math.floor((rw - qBox) / 2), bodyY + 2, qBox, 2);
+        if (c.message) drawFontText(ctx, c.message, rx + 4, bodyY + qBox + 4, rw - 8, 2, '#181c18', MSG_FONTS_35[4]);
+        return;
+      }
+
       if (content.qr && content.layout === 'qr_portrait') return drawQrPortrait35(ctx, c, t);
       if (content.qr && (content.layout === 'qr_side' || content.qr.length > QR_INLINE_MAX)) return drawQrSide35(ctx, c, t, logos);
       ctx.fillStyle = t.bg; ctx.fillRect(0, 0, W35, H35);
@@ -463,7 +534,7 @@ function StandPreview({ content, logos, size = '1.8' }) {
         break;
       }
     }
-  }, [content, logos, is35]);
+  }, [content, logos, media, frameIdx, is35]);
   const portrait = content.qr && content.layout === 'qr_portrait';
   const cw = is35 ? (portrait ? 320 : 480) : (portrait ? 128 : W);
   const ch = is35 ? (portrait ? 480 : 320) : (portrait ? 160 : H);
@@ -493,6 +564,8 @@ export default function DynamicStands() {
   const [logo, setLogo] = useState(null);
   const [bizLogo, setBizLogo] = useState(null);
   const [logoBusy, setLogoBusy] = useState(false);
+  const [bizMedia, setBizMedia] = useState(null);
+  const [mediaBusy, setMediaBusy] = useState('');
   const [previewSize, setPreviewSize] = useState('1.8');
   const [, setTick] = useState(0);
 
@@ -567,6 +640,66 @@ export default function DynamicStands() {
     }
   };
 
+  // Business media (FMJ1 video/GIF) of the selected stand, for the animated preview
+  useEffect(() => {
+    let alive = true;
+    let decoded = null;
+    setBizMedia(null);
+    if (!current?.media?.id) return undefined;
+    fetch(`${API}/${encodeURIComponent(current.device_id)}/media`, { headers: authHeaders() })
+      .then((x) => x.json())
+      .then((r) => {
+        if (!alive || !r.media?.fmj_base64) return;
+        decoded = decodeFmjForPreview(r.media.fmj_base64);
+        if (decoded) setBizMedia(decoded);
+      })
+      .catch(() => {});
+    return () => { alive = false; decoded?.revoke(); };
+  }, [current?.device_id, current?.media?.id]);
+
+  const uploadMedia = async (file) => {
+    if (!file) return;
+    setMediaBusy('Reading frames…');
+    setMsg(null);
+    try {
+      const fmj = await encodeMediaToFmj(file, {
+        width: 240, height: 160, fps: 8, maxSeconds: 6,
+        onProgress: (done, total) => setMediaBusy(`Encoding ${done}/${total}…`),
+      });
+      setMediaBusy('Uploading…');
+      const res = await fetch(`${API}/${encodeURIComponent(current.device_id)}/media`, {
+        method: 'PUT',
+        headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: fmj.buffer,
+      });
+      const r = await res.json().catch(() => ({}));
+      setMsg({ ok: res.ok, text: r.message || (res.ok ? 'Media saved' : `Failed (HTTP ${res.status})`) });
+      if (r.stand) {
+        setStands((list) => list.map((s) => (s.device_id === r.stand.device_id ? r.stand : s)));
+        setPreviewSize('3.5');
+        if (draft && draft.layout !== 'media_full' && draft.layout !== 'media_qr') {
+          set('layout', draft.qr ? 'media_qr' : 'media_full');
+        }
+      }
+    } catch (e) {
+      setMsg({ ok: false, text: e?.message || 'Could not encode that video or GIF' });
+    } finally {
+      setMediaBusy('');
+    }
+  };
+
+  const removeMedia = async () => {
+    setMediaBusy('Removing…');
+    try {
+      const res = await fetch(`${API}/${encodeURIComponent(current.device_id)}/media`, { method: 'DELETE', headers: authHeaders() });
+      const r = await res.json().catch(() => ({}));
+      setMsg({ ok: res.ok, text: r.message || (res.ok ? 'Media removed' : `Failed (HTTP ${res.status})`) });
+      if (r.stand) setStands((list) => list.map((s) => (s.device_id === r.stand.device_id ? r.stand : s)));
+    } finally {
+      setMediaBusy('');
+    }
+  };
+
   // Load the stand's saved content into the editor when another stand is picked
   useEffect(() => {
     setDraft(current ? { ...current.content } : null);
@@ -577,7 +710,7 @@ export default function DynamicStands() {
 
   const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }));
   // logo_id comes from the uploaded logo, not from the editor
-  const strip = (c) => { const { logo_id: _l, ...rest } = c || {}; return rest; };
+  const strip = (c) => { const { logo_id: _l, media_id: _m, ...rest } = c || {}; return rest; };
   const dirty = current && draft && JSON.stringify(strip(current.content)) !== JSON.stringify(strip(draft));
   const toggleWidget = (w, on) => set('widgets', ['clock', 'date'].filter((x) => (x === w ? on : (draft.widgets || []).includes(x))));
   const logoHidden = !!draft?.qr && (draft.layout || 'standard') === 'standard' && draft.qr.length <= QR_INLINE_MAX;
@@ -699,6 +832,12 @@ export default function DynamicStands() {
                     {(draft.layout || 'standard') !== 'standard' && !draft.qr && (
                       <span className="text-xs" style={{ color: '#b45309' }}>Payment layouts need a QR code; without one the standard layout is shown.</span>
                     )}
+                    {(draft.layout === 'media_full' || draft.layout === 'media_qr') && !current.media && (
+                      <span className="text-xs" style={{ color: '#b45309' }}>Upload a Promo Video / GIF below to play on the 3.5" stand.</span>
+                    )}
+                    {(draft.layout === 'media_full' || draft.layout === 'media_qr') && current.board && current.board !== 'flap_dynamic_stand_3.5' && (
+                      <span className="text-xs" style={{ color: '#b45309' }}>Video / GIF playback requires the 3.5" stand (flap_dynamic_stand_3.5).</span>
+                    )}
                     {draft.layout === 'qr_portrait' && (
                       <span className="text-xs text-muted">Mount the stand upright (portrait). Needs stand firmware 1.2.0+.</span>
                     )}
@@ -730,6 +869,25 @@ export default function DynamicStands() {
                       )}
                     </div>
                     <span className="text-xs text-muted">Resized to fit {LOGO_MAX}x{LOGO_MAX} px (transparent PNG works best). Saved and sent to the stand right away. Needs stand firmware 1.3.0+.</span>
+                  </div>
+                  <div className="flex flex-col gap-2" style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+                    <div className="flex items-center gap-2" style={{ flexWrap: 'wrap' }}>
+                      <span className="text-xs text-muted">
+                        {current.media
+                          ? `Promo video: ${current.media.w}×${current.media.h} · ${current.media.fps} fps · ${current.media.frames} frames (${Math.round(current.media.bytes / 1024)} KB)`
+                          : 'Promo Video / GIF (3.5" stand)'}
+                      </span>
+                      <label className="btn btn-secondary" style={{ cursor: mediaBusy ? 'wait' : 'pointer', padding: '4px 10px' }}>
+                        <Film size={14} /> {mediaBusy || (current.media ? 'Change video/GIF' : 'Upload video/GIF')}
+                        <input type="file" accept="video/*,image/gif" hidden disabled={!!mediaBusy} onChange={(e) => { uploadMedia(e.target.files?.[0]); e.target.value = ''; }} />
+                      </label>
+                      {current.media && (
+                        <button className="btn btn-secondary" style={{ padding: '4px 10px' }} disabled={!!mediaBusy} onClick={removeMedia}>
+                          <Trash2 size={14} /> Remove
+                        </button>
+                      )}
+                    </div>
+                    <span className="text-xs text-muted">MP4, WebM or GIF (auto-encoded up to 6 s @ 8 fps, ≤900 KB) — loops offline on the 3.5" stand.</span>
                   </div>
                   <div className="flex flex-col gap-1">
                     <label className="text-sm text-muted">Live widgets (Nepal time, updated by the stand every minute)</label>
@@ -765,7 +923,7 @@ export default function DynamicStands() {
                       </button>
                     ))}
                   </div>
-                  <StandPreview content={draft} logos={{ flap: logo, biz: bizLogo }} size={previewSize} />
+                  <StandPreview content={draft} logos={{ flap: logo, biz: bizLogo }} media={bizMedia} size={previewSize} />
                   <span className="text-xs text-muted">Preview ({previewSize}"){draft.qr ? ' · the real QR code is drawn by the stand' : ''}</span>
                 </div>
               </div>

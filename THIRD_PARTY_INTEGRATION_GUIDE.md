@@ -210,7 +210,7 @@ The answer includes the cardholder lookup (`lookup.status` ok | lost | defective
 
 ## 5.3 Dynamic Stands via Partner API Key
 
-Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic_stand`) are table / counter signs with a 1.8" screen. Partners (e.g. Flap, for a business's stand) can read and change what they show with the same partner API key:
+Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic_stand` for 1.8" and `hardwarecode/flap_dynamic_stand_3.5` for 3.5") are table / counter signs. Partners (e.g. Flap, for a business's stand) can read and change what they show with the same partner API key:
 
 | Method | Path | Scope | Body |
 | :--- | :--- | :--- | :--- |
@@ -220,13 +220,16 @@ Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic
 | `PUT` | `/api/v1/stands/:device_id/logo` | `write:commands` | `{ "w": 40, "h": 40, "rgb565": "<base64>", "alpha": "<base64, optional>", "by": "…" }` |
 | `DELETE` | `/api/v1/stands/:device_id/logo` | `write:commands` | — (back to the Flap logo) |
 | `GET` | `/api/v1/stands/:device_id/logo` | `read:devices` | — → `{ logo: { id, w, h, rgb565, alpha } \| null }` |
+| `PUT` | `/api/v1/stands/:device_id/media` | `write:commands` | `FMJ1` binary (`application/octet-stream`), `{ fmj_base64, by? }`, or raw `video/mp4` / `image/gif` / `video/webm` (when `ffmpeg` is installed on server; pass `?by=…`) |
+| `DELETE` | `/api/v1/stands/:device_id/media` | `write:commands` | — (remove looping video/GIF) |
+| `GET` | `/api/v1/stands/:device_id/media` | `read:devices` | — → `{ media: { id, type, w, h, fps, frames, bytes, fmj_base64 } \| null }` |
 
 `content` (every field optional; missing fields get the default):
 
 | Field | Type | Limit / values |
 | :--- | :--- | :--- |
 | `theme` | string | `brand` (Flap blue), `dark`, `light`, `warm`, `green` |
-| `layout` | string | `standard` (title bar, message, footer, small QR), `qr_side` (landscape: big QR on white at the left, logo / title / message in a column on the right), `qr_portrait` (stand mounted upright like a payment standee: title bar, big QR, message below). Payment layouts need `qr`; without it `standard` is shown. Stand firmware 1.2.0+. |
+| `layout` | string | `standard` (title bar, message, footer, small QR), `qr_side` (landscape: big QR on white at the left, logo / title / message in a column on the right), `qr_portrait` (stand mounted upright like a payment standee: title bar, big QR, message below), `media_full` (3.5" stand: fullscreen looping video/GIF), `media_qr` (3.5" stand: looping video/GIF on left + payment QR and message on right). Payment layouts need `qr`; media layouts need uploaded media (`stand.media`). |
 | `title` | string | ≤ 24 chars; empty = no title bar |
 | `message` | string | ≤ 160 chars; `\n` for a new line; auto-sized to fit |
 | `footer` | string | ≤ 32 chars |
@@ -238,6 +241,8 @@ Dynamic stands (device type `dynamic_stand`, firmware `hardwarecode/flap_dynamic
 The current maximum is also returned as `limits.qr` by `GET /api/v1/stands`. The stand fonts are English letters, numbers and punctuation only; other characters show as `?` (QR codes accept any text). A stand shows new content within ~4 s. The response (`stand`) has `version` and `shown_version`: when they are equal the stand is showing the latest content; `online` is false when the stand has not checked in for 20 s. Only stands of the key's organisation are visible (`404` otherwise). `updated_by` is saved as `<by> · <key label>`.
 
 **Business logo** (stand firmware 1.3.0+): `w` and `h` 8–48 px; `rgb565` = base64 of `w*h*2` bytes, RGB565 little-endian (low byte first), rows top to bottom; optional `alpha` = base64 of `w*h` bytes (0 transparent … 255 solid). The stand blends it onto the screen background, scales it down where space is short, and shows it wherever the logo goes (`show_logo`). Uploading or removing bumps the stand `version`; `content.logo_id` (read-only, ignored in `PUT … /:device_id`) and `stand.logo` (`{ id, w, h }`) show the current logo. The stand downloads the bitmap only when `logo_id` changes and keeps it in flash. Without a logo the Flap logo is shown.
+
+**Promo video / GIF** (3.5" stand `flap_dynamic_stand_3.5` firmware 1.1.0+): `FMJ1` binary (`12`-byte little-endian header `'FMJ1'`, `uint16 w`, `uint16 h`, `uint16 fps`, `uint16 frameCount`, followed by `frameCount` entries of `uint32 frameLen` + JPEG bytes; ≤ 950 KB). Uploading from the dashboard transcodes MP4/WebM/GIF in the browser automatically; partner servers can send `FMJ1` directly or raw `video/mp4` / `image/gif` / `video/webm` (when `ffmpeg` is installed on the backend host). The 3.5" stand caches it in LittleFS and loops it offline (`media_full` or `media_qr`).
 
 `GET /api/v1/devices/:device_id` returns `device_type: "dynamic_stand"` for these devices.
 
